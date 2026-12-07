@@ -1,100 +1,133 @@
-# Pragati — Quantitative Portfolio Curation System
+# Portfolio
 
-A Streamlit suite for building, backtesting and tuning rule-based equity/ETF
-portfolios from live market data. Indicator snapshots are fetched from Yahoo Finance
-and computed in memory on every run — there is no data file to generate or maintain.
+A portfolio system for a 30-ETF Indian universe, with live Yahoo Finance data and
+the measurement layer that decides what it does.
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Nothing to set up first — no files to generate, no data directory to populate.
+
+---
+
+## What this is
+
+`app.py` allocates across **exposure blocks** at equal risk, holds every available
+name inside a block it is allocated to, and scales the whole book toward a
+volatility target. It does not try to pick which sector or which name will win.
+
+That is not a preference, it is what the measurement said. The research layer
+(`research/`, with full findings in [research/README.md](research/README.md)) built a
+walk-forward harness with a positions ledger, real transaction costs and
+random-portfolio nulls, then put the previous 15-name curation engine through it:
+
+| | CAGR | Sharpe ±SE | max DD | turnover | cost/yr | vs random-15 |
+|---|---|---|---|---|---|---|
+| **This system** (BlockRP + vol target) | **15.7%** | **0.78** ±0.65 | −11.0% | 14.5% | 0.39% | — |
+| Equal weight, all 30 | 9.2% | 0.25 ±0.65 | −16.7% | 7.1% | 0.39% | 96th pct |
+| Previous 15-name engine | 4.0% | −0.10 ±0.65 | −19.5% | 84.0% | 3.15% | **30th pct** |
+| NIFTY 50 | 3.0% | −0.18 ±0.65 | −15.8% | 3.2% | 0.03% | 17th pct |
+
+2024-07-01 → 2026-12-07, monthly, net of modelled cost. Three findings drove the
+rebuild:
+
+- **Selection was value-destroying.** The old engine returned 7.1% *gross of all
+  cost* against equal weight's 9.5%, and sat at the 30th percentile of 2,000 random
+  15-name portfolios — slightly worse than the median hat-pick.
+- **Breadth is worth ~4pp a year, free.** Random 15-name portfolios returned a
+  median 5.1% against equal-weight-30's 9.3%. Concentrating into 15 positions cost
+  ~4pp before any skill was in question. So nothing here concentrates.
+- **The only real diversification is metals and global equity.** Restrict the
+  allocator to the two India blocks and it returns 3.8% with a negative Sharpe. All
+  of the measured gain is cross-asset, none of it sector selection.
+
+**Read the CAGR as a structure, not an expectation.** The margin comes largely from
+one fact about this window: gold and US equity returned ~30% a year while Indian
+equity returned 3%. Risk parity was *positioned* for that structurally, not
+predictively. A window where India leads would invert the ranking. And 2.4 years is
+all the history that exists — only 8 of these 30 ETFs traded in early 2023 — so the
+standard error on a Sharpe of 1.0 here is 0.65. The app says so on its own Proof tab
+rather than making you find out.
+
+---
 
 ## Contents
 
-| File | Purpose |
-| --- | --- |
-| `app.py` | Core application and strategy library, and the single source of truth for shared configuration. Defines the `BaseStrategy` subclasses (PR, CL1–CL3, MomentumMasters, VolatilitySurfer, MOM1, MOM2), the `STRATEGY_REGISTRY` and `PORTFOLIO_STYLES` the other apps import, market-regime detection, performance evaluation and final portfolio curation. |
-| `backtest.py` | Backtest engine. Two modes: *Backtest Simulation* (full Pragati system or individual strategies, SIP or lumpsum) and *Lookback Sensitivity Analysis* (A/D-ratio threshold or a target date). |
-| `lookback.py` | Standalone lookback-period optimizer — sweeps training-window lengths and plots performance sensitivity to find a robust region. |
-| `market_data.py` | Live data layer. Fetches daily OHLCV from Yahoo Finance and builds the indicator snapshots the rest of the system consumes. |
-| `symbols.txt` | Default ticker universe (30 Indian ETFs, `.NS` suffix). Mirrors the holdings in Samhita's `Summary Report.xlsx`, which stores symbols bare; the `.NS` suffix is added here. |
+| file | role |
+|---|---|
+| `app.py` | **The system.** Three surfaces: `Today` (the trade list), `Why` (where every weight came from), `Proof` (the record against three benchmarks, with error bars). |
+| `config.py` | The committed strategy, plus a changelog in which every value cites the measurement that set it. Read-only in the UI on purpose. |
+| `positions.py` | The positions ledger, and the single implementation of the no-trade rule — shared with the backtest so the system you run cannot diverge from the system that was measured. |
+| `market_data.py` | Live data layer: fetches daily OHLCV from Yahoo Finance and builds indicator snapshots in memory. |
+| `research/` | The measuring instrument: walk-forward engine, cost model, benchmarks, nulls, CLI. See its [README](research/README.md). |
+| `symbols.txt` | Ticker universe (30 Indian ETFs, `.NS` suffix). Mirrors the holdings in Samhita's `Summary Report.xlsx`. |
+| `engine.py` | The previous 15-name curation engine (8 strategies, softmax blending, regime detection). Kept because `backtest.py` and `lookback.py` run against it and because it is the thing the research layer measures against. Not the system any more. |
+| `backtest.py`, `lookback.py` | Legacy tooling for `engine.py`: simulation modes and training-window sensitivity. |
+| `tests/` | Four suites. See [tests/README.md](tests/README.md). |
 
-## Setup
-
-```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-## Usage
+### Legacy apps
 
 ```bash
-streamlit run app.py         # main curation dashboard
-streamlit run backtest.py    # backtesting + sensitivity analysis
-streamlit run lookback.py    # lookback optimizer
+streamlit run engine.py      # previous curation engine
+streamlit run backtest.py    # its backtester
+streamlit run lookback.py    # its lookback-period optimiser
 ```
 
-Nothing to set up first: each app fetches live data on load. Run them from the
-repository root — `backtest.py` and `lookback.py` resolve `app.py` and `symbols.txt`
-relative to the working directory.
+Run these from the repository root — they resolve `engine.py` and `symbols.txt`
+relative to the working directory. `engine.py` remains the single source of truth for
+`STRATEGY_REGISTRY` and `PORTFOLIO_STYLES`, which the other two import rather than
+copying.
 
-Edit the universe in `app.py`'s sidebar, or in `symbols.txt` for all three apps. Any
-Yahoo Finance ticker works; Indian listings need the `.NS` suffix.
+---
 
-`backtest.py` and `lookback.py` also accept an uploaded A/D-ratio file
-(`.xlsx`/`.csv`) with `DATE` (`DD-MM-YYYY`) and `AD_RATIO` columns to select
-trigger dates.
+## How it works
 
-## Architecture
+**Layer 1 — allocation across blocks.** The 30 ETFs are grouped by *exposure*, not by
+issuer: `india_broad` (4), `india_sector` (22), `metals` (2), `global_equity` (2 —
+MON100 and MASPTOP50 are US equity and belong together, not with the Indian sleeves
+they sit beside in the sheet). Each block's weight is inverse to its own
+equal-weighted portfolio volatility — not to the average volatility of its members,
+because a two-name block is not as diversified as a twenty-name one — capped at 50%
+and water-filled rather than clipped.
 
-`app.py` owns the configuration the whole system shares:
+**Layer 2 — full breadth within a block.** Every member with enough trailing history
+is held, sized inverse to its own volatility. There is no selection step.
 
-- `STRATEGY_REGISTRY` — maps the canonical strategy name (`PR_v1`, `CL_v1`, `CL2`,
-  `CL3`, `MomentumMasters`, `VolatilitySurfer`, `MOM_v1`, `MOM_v2`) to its class.
-- `PORTFOLIO_STYLES` — the three investment styles, their market mixes and the
-  rationale for each mix's membership.
-- `build_strategies(names)` — instantiates strategies by name, raising on unknown names.
-- `resolve_mix(style, mix_name)` — returns a mix's strategies, accepting mix labels
-  with or without their emoji prefix (`get_market_mix_suggestion_v3` returns them with).
+**Volatility target.** The book is scaled toward 10% annualised vol using the
+trailing covariance of the target weights, scaled **down only** — never levered.
+Currently that means roughly two-thirds invested and one-third in cash, which earns
+the short rate.
 
-`backtest.py` and `lookback.py` load `app.py` as a module (bound to `core`) and use
-these instead of defining their own copies. They
-previously each carried a divergent copy with different strategy keys and different mix
-membership, so the three apps were not describing the same system. Add a strategy or
-change a mix in `app.py` only.
+**The trend gate is off.** A breadth gate (the fraction of a block's members above
+their own 200-day average) is implemented and shown on the `Why` tab for information,
+but disabled. It nearly doubles turnover and cost drag to buy drawdown protection
+that cannot be validated on a window containing no sustained decline. It goes on
+after it has been watched through a real one — see `config.CHANGELOG`.
 
-`get_market_mix_suggestion_v3(historical_data)` returns
-`(mix_name, explanation, confidence, details)` — mix name **first**.
+**Implementation.** Monthly rebalance with a no-trade band (the greater of 0.5
+percentage points and 20% of the target weight), because turnover is what killed the
+previous system. The ledger lives in `portfolio.json`; `PORTFOLIO_FILE` redirects it.
 
-`market_data.py` owns data acquisition. `app.load_historical_data(symbols, history_days)`
-returns `[(date, snapshot_df), ...]` and is what `backtest.py` and `lookback.py` call;
-results are cached for 15 minutes, so one fetch serves a whole session.
+---
 
-Indicators are computed **as of** each snapshot date, from that date's trailing history
-only. They are deliberately not precomputed once over the full series and sliced: a
-weekly bar is partial mid-week, so an as-of view and a full-series view disagree on the
-most recent bar. Per-date computation costs more but keeps the snapshots free of
-lookahead.
+## Notes and limits
 
-## Notes
-
-- `system.log` is written at runtime and is not tracked. No data files are produced.
-- **History depth drives load time**: roughly 0.4s per snapshot date for 30 symbols, so
-  the 60-date default takes about 20s on a cold cache. Training is the slower half —
-  `evaluate_historical_performance` walks expanding windows, so a 25-date lookback over
-  5 strategies costs around 40s. Both are cached.
-- **Long-horizon indicators need long histories.** A 200-period *weekly* MA wants about
-  four years of daily bars. Most of the default ETF universe listed more recently than
-  that, so those readings fall back to a median proxy via the strategies' data cleaning.
-  `app.py`'s sidebar reports per-symbol coverage; treat `ma200 weekly` signals as thin
-  for young symbols.
-- A symbol whose most recent bar is more than ten trading days before a snapshot date is
-  excluded from it, so a delisted or halted instrument cannot carry a stale price forward
-  and look like a live holding.
-- Indicators are computed on daily and weekly timeframes: RSI, a liquidity
-  oscillator with 9/21 EMAs and a 20-period z-score, 20/90/200 moving averages
-  and 20-period standard deviation.
-- Position sizing is bounded to 1%–10% per holding. With fewer than 10 holdings the
-  10% cap cannot sum to 100%, so it relaxes to equal weight — the nearest feasible
-  allocation.
-- Strategy blend weights come from a softmax over each strategy's training Sharpe,
-  standardised first so the result depends on the spread between strategies rather than
-  the absolute level. `SHARPE_SOFTMAX_BETA` (default 1.0) sets the temperature in units
-  of cross-sectional standard deviations: raise it to concentrate on the leaders, lower
-  it to flatten toward equal weight. Annualising a short window lifts every Sharpe into
-  the high single digits, which is why the level itself must not matter.
+- **Load time.** The first run fetches ~30 series (a few seconds) and is cached for
+  the session. `research/` persists bars under `data/bars`, which the app prefers
+  when present.
+- **Coverage.** Young listings cannot be sized and are listed as not held on the
+  `Why` tab rather than silently dropped: `NIFTYIETF.NS` has 32 bars, `CHEMICAL.NS`
+  88. Only 8 of 30 have the ~1,000 bars a 200-period weekly average needs.
+- **Not truly point-in-time.** Yahoo serves *currently* adjusted history, so split
+  and dividend adjustments are applied retroactively and the backtest sees prices
+  nobody could have seen then. Small for broad ETFs, not nil. `research/datastore.py`
+  starts accumulating real vintages from today.
+- **Spreads are assumed, not measured.** Two published OHLC spread estimators were
+  tried and both failed on this universe — Corwin-Schultz returned a negative spread
+  on 100% of days for all 30 symbols. Costs use an explicit liquidity-tiered
+  assumption that `research.run --sensitivity` stresses from 0× to 4×. Details in
+  [research/README.md](research/README.md).
+- **Costs assume the ETF STT schedule** — 0.001% on the sell side only, not equity
+  delivery's 0.1% both sides. Worth ~20bps a round trip, so worth stating.

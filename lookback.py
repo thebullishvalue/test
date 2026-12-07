@@ -13,15 +13,15 @@ import os
 @st.cache_resource
 def load_app_as_module():
     """
-    Safely loads 'app.py' as a Python module by temporarily overriding
+    Safely loads 'engine.py' as a Python module by temporarily overriding
     problematic Streamlit functions during the import process. This allows
     us to access its logic without triggering UI-related errors and without
     modifying the source file.
     """
-    app_path = "app.py"
+    app_path = "engine.py"
     if not os.path.exists(app_path):
         st.error(f"Fatal Error: '{app_path}' not found in the current directory.")
-        st.info("Please ensure 'lookback.py' and 'app.py' are in the same folder.")
+        st.info("Please ensure 'lookback.py' and 'engine.py' are in the same folder.")
         return None
 
     # --- Safe Import Mechanism ---
@@ -39,12 +39,12 @@ def load_app_as_module():
         st.markdown = do_nothing
 
         # Now, perform the import. The calls to set_page_config and markdown
-        # inside app.py will be harmlessly absorbed by our do_nothing function.
-        spec = importlib.util.spec_from_file_location("app", app_path)
+        # inside engine.py will be harmlessly absorbed by our do_nothing function.
+        spec = importlib.util.spec_from_file_location("engine", app_path)
         app_module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(app_module)
         
-        st.success("Successfully loaded 'app.py' module, bypassing UI conflicts.")
+        st.success("Successfully loaded 'engine.py' module, bypassing UI conflicts.")
         return app_module
 
     except Exception as e:
@@ -242,7 +242,7 @@ def main():
     if not core:
         st.stop()
     
-    # Single source of truth lives in app.py; this file used to carry its own
+    # Single source of truth lives in engine.py; this file used to carry its own
     # copy of the mixes with different strategy keys ('PR_v1' vs 'PRStrategy') and
     # different members, so it was never analysing the mixes the system actually runs.
     PORTFOLIO_STYLES = core.PORTFOLIO_STYLES

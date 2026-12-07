@@ -44,9 +44,9 @@ logger = logging.getLogger("BacktestEngine")
 # --- Module Loader ---
 @st.cache_resource
 def load_app_as_module():
-    app_path = "app.py"
+    app_path = "engine.py"
     if not os.path.exists(app_path):
-        st.error(f"Fatal Error: 'app.py' not found.")
+        st.error(f"Fatal Error: 'engine.py' not found.")
         return None
     original_set_page_config = st.set_page_config
     original_markdown = st.markdown
@@ -54,12 +54,12 @@ def load_app_as_module():
     try:
         st.set_page_config = do_nothing
         st.markdown = do_nothing
-        spec = importlib.util.spec_from_file_location("app", app_path)
+        spec = importlib.util.spec_from_file_location("engine", app_path)
         app_module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(app_module)
         return app_module
     except Exception as e:
-        st.error(f"Failed to load 'app.py': {e}")
+        st.error(f"Failed to load 'engine.py': {e}")
         return None
     finally:
         st.set_page_config = original_set_page_config
@@ -70,14 +70,14 @@ if not core:
     st.stop()
 
 # --- Global Configurations & Styles ---
-# Single source of truth lives in app.py. This file used to carry its own copy of
+# Single source of truth lives in engine.py. This file used to carry its own copy of
 # the mixes, keyed by class name ('PRStrategy') and with different members from the
-# ones app.py documents and runs, so the backtest measured a different system
+# ones engine.py documents and runs, so the backtest measured a different system
 # from the one in production.
 PORTFOLIO_STYLES = core.PORTFOLIO_STYLES
 
 # --- Enhanced UI Theme ---
-# "Glowy Matte" Gold/Yellow Inspired Dashboard CSS from app.py
+# "Glowy Matte" Gold/Yellow Inspired Dashboard CSS from engine.py
 st.markdown("""
 <style>
     :root {

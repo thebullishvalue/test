@@ -106,9 +106,11 @@ def main(argv=None) -> int:
     multiples = [0.0, 1.0, 2.0, 4.0] if args.sensitivity else [args.spread_multiple]
     for mult in multiples:
         cfg = BacktestConfig(start=args.start, end=args.end, rebalance=args.rebalance)
+        # --bootstrap 0 means skip the null entirely, so the K must go too:
+        # leaving it set asked run_bootstrap for None draws.
         out = evaluate(models, bars, symbols, cfg, CostModel(spread_multiple=mult),
-                       bootstrap_k=args.positions,
-                       bootstrap_n=args.bootstrap if args.bootstrap else None)
+                       bootstrap_k=args.positions if args.bootstrap else None,
+                       bootstrap_n=args.bootstrap or 0)
         print()
         print("=" * 104)
         print(format_report(out))

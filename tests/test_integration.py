@@ -1,7 +1,7 @@
 import os, sys, logging, importlib.util, harness, numpy as np, pandas as pd
 harness.build(n_days=14, n_sym=12); os.chdir(harness.WORK)
-# the tools load "app.py" from the cwd
-for f in ("app.py","backtest.py","lookback.py","market_data.py"):
+# the tools load "engine.py" from the cwd
+for f in ("engine.py","app.py","backtest.py","lookback.py","market_data.py","config.py","positions.py"):
     tgt = os.path.join(harness.WORK, f)
     if os.path.islink(tgt) or os.path.exists(tgt): os.remove(tgt)
     os.symlink(os.path.join(harness.REPO, f), tgt)
@@ -11,7 +11,7 @@ def load(name):
     m = importlib.util.module_from_spec(spec); sys.modules[name] = m; spec.loader.exec_module(m)
     return m
 
-P = load("app"); logging.disable(logging.CRITICAL)
+P = load("engine"); logging.disable(logging.CRITICAL)
 data = P.load_historical_data(history_days=34)
 hmap = {d.strftime('%Y-%m-%d'): df for d, df in data}
 dates = sorted(hmap)
@@ -30,9 +30,9 @@ _lb_core = LB.load_app_as_module()
 check(_lb_core is not None and hasattr(_lb_core, 'PORTFOLIO_STYLES') and hasattr(_lb_core, 'resolve_mix'),
       "lookback.py's loader returns the app module with the shared config")
 check(_lb_core.PORTFOLIO_STYLES == P.PORTFOLIO_STYLES,
-      "lookback.py uses app.py's PORTFOLIO_STYLES verbatim")
+      "lookback.py uses engine.py's PORTFOLIO_STYLES verbatim")
 check(BT.PORTFOLIO_STYLES == P.PORTFOLIO_STYLES and list(BT.PORTFOLIO_STYLES) == list(P.PORTFOLIO_STYLES),
-      "backtest.py uses app.py's PORTFOLIO_STYLES verbatim")
+      "backtest.py uses engine.py's PORTFOLIO_STYLES verbatim")
 
 print("\n=== lookback.py sensitivity, A/D Ratio mode (dynamic mixes) ===")
 picked = []

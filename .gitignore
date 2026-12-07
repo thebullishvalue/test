@@ -8,6 +8,8 @@ venv/
 # caches (data/bars, data/cache): large, regenerable, machine-specific.
 # `python -m research.run --sync` rebuilds them.
 data/
+# The positions ledger: your actual holdings. Personal, and never committed.
+portfolio.json
 system.log
 *.log
 .streamlit/secrets.toml

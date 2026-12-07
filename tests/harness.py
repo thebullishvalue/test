@@ -82,8 +82,8 @@ def build(n_days: int = 40, n_sym: int = 15, seed: int = 7):
 
 
 def load_app():
-    spec = importlib.util.spec_from_file_location("app", os.path.join(REPO, "app.py"))
+    spec = importlib.util.spec_from_file_location("engine", os.path.join(REPO, "engine.py"))
     m = importlib.util.module_from_spec(spec)
-    sys.modules["app"] = m
+    sys.modules["engine"] = m
     spec.loader.exec_module(m)
     return m

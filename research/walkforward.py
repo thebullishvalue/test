@@ -24,6 +24,8 @@ from typing import Callable, Dict, List, Optional, Protocol
 import numpy as np
 import pandas as pd
 
+from positions import should_trade
+
 from .costs import CostModel
 from .metrics import Summary, summarise, DEFAULT_RF_ANNUAL, TRADING_DAYS
 
@@ -157,22 +159,12 @@ def run_backtest(model: TargetModel, bars: Dict[str, pd.DataFrame],
                 cur_notional = units.get(s, 0.0) * p
                 cur_w = cur_notional / equity if equity > 0 else 0.0
                 tgt_w = targets.get(s, 0.0)
-                drift = tgt_w - cur_w
-
-                # The band governs REBALANCING, not INITIATION. Applying it to a
-                # position that does not exist yet means a wide band leaves the
-                # whole book in cash forever and the backtest silently reports a
-                # cash return -- which is what the first version of this did.
-                if not units.get(s, 0.0):
-                    # Opening is governed by its own threshold, not by the band.
-                    # Reusing band_abs here meant a wide band blocked initiation
-                    # too, leaving the book in cash and reporting a cash return.
-                    if tgt_w <= config.min_open_weight:
-                        continue          # do not open a dust position
-                elif tgt_w == 0.0:
-                    if cur_w <= config.band_abs:
-                        continue          # do not pay to clear dust
-                elif abs(drift) <= max(config.band_abs, config.band_rel * tgt_w):
+                # The no-trade rule is imported from positions.py, not reimplemented
+                # here: the live trade list applies the same function, so the system
+                # that runs cannot quietly diverge from the system that was measured.
+                if not should_trade(cur_w, tgt_w, bool(units.get(s, 0.0)),
+                                    config.band_abs, config.band_rel,
+                                    config.min_open_weight):
                     continue
 
                 delta_notional = tgt_w * equity - cur_notional

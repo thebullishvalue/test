@@ -3,7 +3,7 @@ Adapter that puts the live curation engine behind the `TargetModel` interface.
 
 Two problems to solve.
 
-Headless import. `app.py` is a Streamlit script and touches `st.*` at import time,
+Headless import. `engine.py` is a Streamlit script and touches `st.*` at import time,
 so it is loaded here against a stub. That is a research convenience, not a
 production path; nothing in the app imports this module.
 
@@ -71,13 +71,13 @@ def _install_streamlit_stub() -> None:
 
 
 def load_engine():
-    """Import app.py headlessly and return the module."""
+    """Import engine.py headlessly and return the module."""
     _install_streamlit_stub()
     if REPO not in sys.path:
         sys.path.insert(0, REPO)
-    spec = importlib.util.spec_from_file_location('app', os.path.join(REPO, 'app.py'))
+    spec = importlib.util.spec_from_file_location('engine', os.path.join(REPO, 'engine.py'))
     mod = importlib.util.module_from_spec(spec)
-    sys.modules['app'] = mod
+    sys.modules['engine'] = mod
     spec.loader.exec_module(mod)
     return mod
 
