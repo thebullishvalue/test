@@ -7,7 +7,7 @@ portfolios from daily indicator snapshots.
 
 | File | Purpose |
 | --- | --- |
-| `pragati.py` | Core application and strategy library, and the single source of truth for shared configuration. Defines the `BaseStrategy` subclasses (PR, CL1–CL3, MomentumMasters, VolatilitySurfer, MOM1, MOM2), the `STRATEGY_REGISTRY` and `PORTFOLIO_STYLES` the other apps import, market-regime detection, performance evaluation and final portfolio curation. |
+| `app.py` | Core application and strategy library, and the single source of truth for shared configuration. Defines the `BaseStrategy` subclasses (PR, CL1–CL3, MomentumMasters, VolatilitySurfer, MOM1, MOM2), the `STRATEGY_REGISTRY` and `PORTFOLIO_STYLES` the other apps import, market-regime detection, performance evaluation and final portfolio curation. |
 | `backtest.py` | Backtest engine. Two modes: *Backtest Simulation* (full Pragati system or individual strategies, SIP or lumpsum) and *Lookback Sensitivity Analysis* (A/D-ratio threshold or a target date). |
 | `lookback.py` | Standalone lookback-period optimizer — sweeps training-window lengths and plots performance sensitivity to find a robust region. |
 | `backdata.py` | Snapshot generator. Downloads OHLCV from Yahoo Finance and writes one indicator CSV per trading day into `data/historical/`, plus a zip bundle. |
@@ -32,11 +32,11 @@ streamlit run backdata.py
 Paste the contents of `symbols.txt` into the ticker box, pick a date range, and
 click **Generate Snapshots**.
 
-Then run any of the apps from the repository root (they load `pragati.py` from
-the current directory):
+Then run any of the apps from the repository root (`backtest.py` and `lookback.py`
+load `app.py` from the current directory):
 
 ```bash
-streamlit run pragati.py     # main curation dashboard
+streamlit run app.py         # main curation dashboard
 streamlit run backtest.py    # backtesting + sensitivity analysis
 streamlit run lookback.py    # lookback optimizer
 ```
@@ -47,7 +47,7 @@ trigger dates.
 
 ## Architecture
 
-`pragati.py` owns the configuration the whole system shares:
+`app.py` owns the configuration the whole system shares:
 
 - `STRATEGY_REGISTRY` — maps the canonical strategy name (`PR_v1`, `CL_v1`, `CL2`,
   `CL3`, `MomentumMasters`, `VolatilitySurfer`, `MOM_v1`, `MOM_v2`) to its class.
@@ -57,10 +57,11 @@ trigger dates.
 - `resolve_mix(style, mix_name)` — returns a mix's strategies, accepting mix labels
   with or without their emoji prefix (`get_market_mix_suggestion_v3` returns them with).
 
-`backtest.py` and `lookback.py` import these instead of defining their own copies. They
+`backtest.py` and `lookback.py` load `app.py` as a module (bound to `core`) and use
+these instead of defining their own copies. They
 previously each carried a divergent copy with different strategy keys and different mix
 membership, so the three apps were not describing the same system. Add a strategy or
-change a mix in `pragati.py` only.
+change a mix in `app.py` only.
 
 `get_market_mix_suggestion_v3(historical_data)` returns
 `(mix_name, explanation, confidence, details)` — mix name **first**.

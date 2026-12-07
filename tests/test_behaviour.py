@@ -1,6 +1,6 @@
 import os, logging, harness, numpy as np, pandas as pd
 harness.build(); os.chdir(harness.WORK)
-P = harness.load_pragati(); logging.disable(logging.CRITICAL)
+P = harness.load_app(); logging.disable(logging.CRITICAL)
 data = P.load_historical_data()
 df = data[-1][1]
 fails = []

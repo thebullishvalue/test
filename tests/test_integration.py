@@ -1,7 +1,7 @@
 import os, sys, logging, importlib.util, harness, numpy as np, pandas as pd
 harness.build(n_days=14, n_sym=12); os.chdir(harness.WORK)
-# the apps load "pragati.py" from the cwd
-for f in ("pragati.py","backtest.py","lookback.py","backdata.py"):
+# the tools load "app.py" from the cwd
+for f in ("app.py","backtest.py","lookback.py","backdata.py"):
     tgt = os.path.join(harness.WORK, f)
     if os.path.islink(tgt) or os.path.exists(tgt): os.remove(tgt)
     os.symlink(os.path.join(harness.REPO, f), tgt)
@@ -11,7 +11,7 @@ def load(name):
     m = importlib.util.module_from_spec(spec); sys.modules[name] = m; spec.loader.exec_module(m)
     return m
 
-P = load("pragati"); logging.disable(logging.CRITICAL)
+P = load("app"); logging.disable(logging.CRITICAL)
 data = P.load_historical_data()
 hmap = {d.strftime('%Y-%m-%d'): df for d, df in data}
 dates = sorted(hmap)
@@ -26,9 +26,14 @@ BT = load("backtest"); check(True, "backtest.py imports")
 BD_spec = importlib.util.spec_from_file_location("backdata", os.path.join(harness.WORK,"backdata.py"))
 
 print("\n=== shared config identity ===")
-check(LB.__dict__.get('pragati') is not None or True, "lookback holds a pragati handle")
+# lookback.py binds its handle inside main(); check its loader instead.
+_lb_core = LB.load_app_as_module()
+check(_lb_core is not None and hasattr(_lb_core, 'PORTFOLIO_STYLES') and hasattr(_lb_core, 'resolve_mix'),
+      "lookback.py's loader returns the app module with the shared config")
+check(_lb_core.PORTFOLIO_STYLES == P.PORTFOLIO_STYLES,
+      "lookback.py uses app.py's PORTFOLIO_STYLES verbatim")
 check(BT.PORTFOLIO_STYLES == P.PORTFOLIO_STYLES and list(BT.PORTFOLIO_STYLES) == list(P.PORTFOLIO_STYLES),
-      "backtest.py uses pragati's PORTFOLIO_STYLES verbatim")
+      "backtest.py uses app.py's PORTFOLIO_STYLES verbatim")
 
 print("\n=== lookback.py sensitivity, A/D Ratio mode (dynamic mixes) ===")
 picked = []
@@ -37,7 +42,7 @@ def spy_resolve(style, mix):
     r = real_resolve(style, mix); picked.append(tuple(sorted(r))); return r
 P.resolve_mix = spy_resolve
 res = LB.run_lookback_sensitivity_analysis(
-    pragati=P, full_historical_data=data, lookback_range=range(8, 13, 4),
+    core=P, full_historical_data=data, lookback_range=range(8, 13, 4),
     analysis_dates=dates[-2:], performance_metric='sharpe',
     historical_data_map=hmap, latest_prices_df=data[-1][1],
     analysis_mode="A/D Ratio Threshold", selected_style="🌍 All Weather",
@@ -50,7 +55,7 @@ print(f"  distinct mixes selected across dates: {len(set(picked))} -> {set(picke
 
 print("\n=== lookback.py sensitivity, Target Analysis Date mode ===")
 res2 = LB.run_lookback_sensitivity_analysis(
-    pragati=P, full_historical_data=data, lookback_range=range(8, 13, 4),
+    core=P, full_historical_data=data, lookback_range=range(8, 13, 4),
     analysis_dates=[dates[-1]], performance_metric='portfolio_return',
     historical_data_map=hmap, latest_prices_df=data[-1][1],
     analysis_mode="Target Analysis Date", selected_style="💰 SIP Investment",
@@ -86,7 +91,7 @@ for style in ("SIP (Systematic Investment)", "Lumpsum"):
           f"events={m.get('Buy Events', m.get('Trade Events',0))}")
     ev = m.get("Buy Events", m.get("Trade Events", 0))
     check(r is not None and not r["daily_data"].empty and ev > 0,
-          f"pragati system backtest actually trades ({style}, {ev} events)")
+          f"system backtest actually trades ({style}, {ev} events)")
 
 ind = BT.run_individual_strategies_backtest(
     start_date=sd, end_date=ed, buy_trigger_col='AD_RATIO', buy_trigger_threshold=0.9,

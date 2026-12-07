@@ -1,4 +1,4 @@
-"""Headless harness: stub streamlit, generate synthetic snapshots, exercise pragati engine."""
+"""Headless harness: stub streamlit, generate synthetic snapshots, exercise the app engine."""
 import sys, os, types, tempfile, importlib.util
 import numpy as np, pandas as pd
 
@@ -109,9 +109,9 @@ def build(n_days=30, n_sym=30, seed=7):
                                      index=False, float_format='%.4f')
     return hist
 
-def load_pragati():
-    spec = importlib.util.spec_from_file_location("pragati", os.path.join(REPO, "pragati.py"))
+def load_app():
+    spec = importlib.util.spec_from_file_location("app", os.path.join(REPO, "app.py"))
     m = importlib.util.module_from_spec(spec)
-    sys.modules["pragati"] = m
+    sys.modules["app"] = m
     spec.loader.exec_module(m)
     return m

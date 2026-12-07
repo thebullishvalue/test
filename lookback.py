@@ -11,17 +11,17 @@ import os
 
 # --- Module Loader ---
 @st.cache_resource
-def load_pragati_as_module():
+def load_app_as_module():
     """
-    Safely loads 'pragati.py' as a Python module by temporarily overriding
+    Safely loads 'app.py' as a Python module by temporarily overriding
     problematic Streamlit functions during the import process. This allows
     us to access its logic without triggering UI-related errors and without
     modifying the source file.
     """
-    pragati_path = "pragati.py"
-    if not os.path.exists(pragati_path):
-        st.error(f"Fatal Error: '{pragati_path}' not found in the current directory.")
-        st.info("Please ensure 'optimizer_app.py' and 'pragati.py' are in the same folder.")
+    app_path = "app.py"
+    if not os.path.exists(app_path):
+        st.error(f"Fatal Error: '{app_path}' not found in the current directory.")
+        st.info("Please ensure 'lookback.py' and 'app.py' are in the same folder.")
         return None
 
     # --- Safe Import Mechanism ---
@@ -39,16 +39,16 @@ def load_pragati_as_module():
         st.markdown = do_nothing
 
         # Now, perform the import. The calls to set_page_config and markdown
-        # inside pragati.py will be harmlessly absorbed by our do_nothing function.
-        spec = importlib.util.spec_from_file_location("pragati", pragati_path)
-        pragati_module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(pragati_module)
+        # inside app.py will be harmlessly absorbed by our do_nothing function.
+        spec = importlib.util.spec_from_file_location("app", app_path)
+        app_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(app_module)
         
-        st.success("Successfully loaded 'pragati.py' module, bypassing UI conflicts.")
-        return pragati_module
+        st.success("Successfully loaded 'app.py' module, bypassing UI conflicts.")
+        return app_module
 
     except Exception as e:
-        st.error(f"Fatal Error: Failed to load '{pragati_path}' as a module.")
+        st.error(f"Fatal Error: Failed to load '{app_path}' as a module.")
         st.error(f"Details: {e}")
         return None
 
@@ -60,7 +60,7 @@ def load_pragati_as_module():
 
 # --- Core Analysis Functions ---
 def run_lookback_sensitivity_analysis(
-    pragati: object,
+    core: object,
     full_historical_data: List[Tuple[datetime, pd.DataFrame]],
     lookback_range: range,
     analysis_dates: List[str],
@@ -111,9 +111,9 @@ def run_lookback_sensitivity_analysis(
                     # Reading element [1] took the explanation text, so the mix lookup
                     # never matched and this mode silently used the fallback mix on every
                     # date instead of the detected regime's mix.
-                    mix_name, _, _, _ = pragati.get_market_mix_suggestion_v3(regime_detection_window)
+                    mix_name, _, _, _ = core.get_market_mix_suggestion_v3(regime_detection_window)
                     try:
-                        strategies_to_test = pragati.resolve_mix(selected_style, mix_name)
+                        strategies_to_test = core.resolve_mix(selected_style, mix_name)
                     except KeyError:
                         logging.warning("Unresolvable mix %r; using the fallback mix.", mix_name)
                         strategies_to_test = static_strategies_to_test
@@ -125,20 +125,20 @@ def run_lookback_sensitivity_analysis(
                 continue
 
             # Run backtest on the training window with the correct strategy mix
-            performance = pragati.evaluate_historical_performance(strategies_to_test, training_window)
+            performance = core.evaluate_historical_performance(strategies_to_test, training_window)
             
             metric_value = 0
             if performance_metric == 'portfolio_return':
                 test_df = historical_data_map.get(analysis_date_str)
                 if test_df is not None and latest_prices_df is not None:
-                    curated_port, _, _ = pragati.curate_final_portfolio(
+                    curated_port, _, _ = core.curate_final_portfolio(
                         strategies=strategies_to_test,
                         performance=performance,
                         current_df=test_df,
                         sip_amount=100000, num_positions=30, min_pos_pct=1.0, max_pos_pct=10.0
                     )
                     if not curated_port.empty:
-                        metric_value = pragati.compute_portfolio_return(curated_port, latest_prices_df)
+                        metric_value = core.compute_portfolio_return(curated_port, latest_prices_df)
             else:
                 metric_value = performance.get('strategy', {}).get('System_Curated', {}).get('metrics', {}).get(performance_metric, 0)
             
@@ -238,16 +238,16 @@ def main():
     st.title("🔬 Pragati: Lookback Period Optimizer")
     st.markdown("A tool to find a robust training lookback period for a given strategy mix by analyzing performance sensitivity.")
 
-    pragati = load_pragati_as_module()
-    if not pragati:
+    core = load_app_as_module()
+    if not core:
         st.stop()
     
-    # Single source of truth lives in pragati.py; this file used to carry its own
+    # Single source of truth lives in app.py; this file used to carry its own
     # copy of the mixes with different strategy keys ('PR_v1' vs 'PRStrategy') and
     # different members, so it was never analysing the mixes the system actually runs.
-    PORTFOLIO_STYLES = pragati.PORTFOLIO_STYLES
+    PORTFOLIO_STYLES = core.PORTFOLIO_STYLES
 
-    all_historical_data = pragati.load_historical_data()
+    all_historical_data = core.load_historical_data()
     if not all_historical_data:
         st.error("No historical data found. Please ensure data exists in the `data/historical` directory.")
         st.stop()
@@ -268,7 +268,7 @@ def main():
         analysis_date_str = st.sidebar.selectbox("Select Analysis Date", available_dates, help="The date on which to generate the portfolio.")
         analysis_dates = [analysis_date_str]
         selected_mix = st.sidebar.selectbox("2. Select Market Mix", options=list(PORTFOLIO_STYLES[selected_style]["mixes"].keys()))
-        static_strategies_to_test = pragati.resolve_mix(selected_style, selected_mix)
+        static_strategies_to_test = core.resolve_mix(selected_style, selected_mix)
 
     else: # A/D Ratio Threshold Mode
         st.sidebar.selectbox("2. Select Market Mix", 
@@ -277,7 +277,7 @@ def main():
                              disabled=True, 
                              help="In this mode, the market mix is detected automatically for each analysis date.")
         # Fallback mix for dates where the regime cannot be resolved.
-        static_strategies_to_test = pragati.resolve_mix(selected_style, "Chop/Consolidate Mix")
+        static_strategies_to_test = core.resolve_mix(selected_style, "Chop/Consolidate Mix")
 
         ad_file = st.sidebar.file_uploader("Upload A/D Ratio Excel File", type=['xlsx', 'xls'])
         ad_threshold = st.sidebar.number_input("A/D Ratio Threshold", min_value=0.0, max_value=5.0, value=0.7, step=0.1, help="Find dates where A/D Ratio was BELOW this value.")
@@ -341,7 +341,7 @@ def main():
 
             with st.spinner(f"Running analysis for {len(analysis_dates)} date(s) across {len(lookback_range)} lookback periods... This may take a while."):
                 results = run_lookback_sensitivity_analysis(
-                    pragati=pragati,
+                    core=core,
                     full_historical_data=all_historical_data,
                     lookback_range=lookback_range,
                     analysis_dates=analysis_dates,

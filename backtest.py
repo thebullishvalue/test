@@ -43,10 +43,10 @@ logger = logging.getLogger("BacktestEngine")
 
 # --- Module Loader ---
 @st.cache_resource
-def load_pragati_as_module():
-    pragati_path = "pragati.py"
-    if not os.path.exists(pragati_path):
-        st.error(f"Fatal Error: 'pragati.py' not found.")
+def load_app_as_module():
+    app_path = "app.py"
+    if not os.path.exists(app_path):
+        st.error(f"Fatal Error: 'app.py' not found.")
         return None
     original_set_page_config = st.set_page_config
     original_markdown = st.markdown
@@ -54,30 +54,30 @@ def load_pragati_as_module():
     try:
         st.set_page_config = do_nothing
         st.markdown = do_nothing
-        spec = importlib.util.spec_from_file_location("pragati", pragati_path)
-        pragati_module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(pragati_module)
-        return pragati_module
+        spec = importlib.util.spec_from_file_location("app", app_path)
+        app_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(app_module)
+        return app_module
     except Exception as e:
-        st.error(f"Failed to load 'pragati.py': {e}")
+        st.error(f"Failed to load 'app.py': {e}")
         return None
     finally:
         st.set_page_config = original_set_page_config
         st.markdown = original_markdown
 
-pragati = load_pragati_as_module()
-if not pragati:
+core = load_app_as_module()
+if not core:
     st.stop()
 
 # --- Global Configurations & Styles ---
-# Single source of truth lives in pragati.py. This file used to carry its own copy of
+# Single source of truth lives in app.py. This file used to carry its own copy of
 # the mixes, keyed by class name ('PRStrategy') and with different members from the
-# ones pragati.py documents and runs, so the backtest measured a different system
+# ones app.py documents and runs, so the backtest measured a different system
 # from the one in production.
-PORTFOLIO_STYLES = pragati.PORTFOLIO_STYLES
+PORTFOLIO_STYLES = core.PORTFOLIO_STYLES
 
 # --- Enhanced UI Theme ---
-# "Glowy Matte" Gold/Yellow Inspired Dashboard CSS from pragati.py
+# "Glowy Matte" Gold/Yellow Inspired Dashboard CSS from app.py
 st.markdown("""
 <style>
     :root {
@@ -212,7 +212,7 @@ def run_pragati_system_backtest(start_date, end_date, buy_trigger_col, buy_trigg
                                 capital_amount, deployment_style, lookback_period, selected_style, 
                                 _status_placeholder, _external_trigger_df):
     logger.info(f"STARTING: Pragati System Backtest | Mode: {deployment_style}")
-    all_historical_data = pragati.load_historical_data()
+    all_historical_data = core.load_historical_data()
     simulation_data = [(d, df) for d, df in all_historical_data if start_date <= d.date() <= end_date]
     daily_values, portfolio_units, total_investment, current_capital, buy_signal_active = [], {}, 0, capital_amount, False
     trade_log = []
@@ -247,15 +247,15 @@ def run_pragati_system_backtest(start_date, end_date, buy_trigger_col, buy_trigg
             amount_to_deploy = (capital_amount + realised_cash) if deployment_style == 'SIP (Systematic Investment)' else current_capital
             if amount_to_deploy > 1000:
                 regime_detection_window = [d for d in all_historical_data if d[0] < current_date]
-                mix_name, _, _, _ = pragati.get_market_mix_suggestion_v3(regime_detection_window)
+                mix_name, _, _, _ = core.get_market_mix_suggestion_v3(regime_detection_window)
                 try:
-                    strategies_to_run = pragati.resolve_mix(selected_style, mix_name)
+                    strategies_to_run = core.resolve_mix(selected_style, mix_name)
                 except KeyError:
                     logger.warning("Unresolvable mix %r; using the chop mix.", mix_name)
-                    strategies_to_run = pragati.resolve_mix(selected_style, "Chop/Consolidate Mix")
+                    strategies_to_run = core.resolve_mix(selected_style, "Chop/Consolidate Mix")
                 training_window = regime_detection_window[-lookback_period:]
-                performance = pragati.evaluate_historical_performance(strategies_to_run, training_window)
-                curated_port, _, _ = pragati.curate_final_portfolio(
+                performance = core.evaluate_historical_performance(strategies_to_run, training_window)
+                curated_port, _, _ = core.curate_final_portfolio(
                     strategies=strategies_to_run, performance=performance, current_df=current_df, 
                     sip_amount=amount_to_deploy, num_positions=30, min_pos_pct=1.0, max_pos_pct=10.0
                 )
@@ -291,8 +291,8 @@ def run_individual_strategies_backtest(start_date, end_date, buy_trigger_col, bu
                                        capital_amount, deployment_style,
                                        _status_placeholder, _external_trigger_df):
     logger.info(f"STARTING: Individual Strategy Analysis | Mode: {deployment_style}")
-    all_historical_data = pragati.load_historical_data()
-    strategies = pragati.build_strategies()
+    all_historical_data = core.load_historical_data()
+    strategies = core.build_strategies()
     simulation_data = [(d, df) for d, df in all_historical_data if start_date <= d.date() <= end_date]
     all_results = {}
 
@@ -382,22 +382,22 @@ def run_lookback_sensitivity_analysis(full_historical_data, lookback_range, anal
             strategies_to_test = static_strategies_to_test
             if analysis_mode == "A/D Ratio Threshold":
                 regime_detection_window = [d for d in full_historical_data if d[0] <= analysis_date]
-                mix_name, _, _, _ = pragati.get_market_mix_suggestion_v3(regime_detection_window)
+                mix_name, _, _, _ = core.get_market_mix_suggestion_v3(regime_detection_window)
                 try:
-                    strategies_to_test = pragati.resolve_mix(selected_style, mix_name)
+                    strategies_to_test = core.resolve_mix(selected_style, mix_name)
                 except KeyError:
                     continue
             
             if strategies_to_test is None: continue
 
-            performance = pragati.evaluate_historical_performance(strategies_to_test, training_window)
+            performance = core.evaluate_historical_performance(strategies_to_test, training_window)
             metric_value = 0
             if performance_metric == 'portfolio_return':
-                curated_port, _, _ = pragati.curate_final_portfolio(
+                curated_port, _, _ = core.curate_final_portfolio(
                     strategies=strategies_to_test, performance=performance, current_df=historical_data_map.get(date_str),
                     sip_amount=100000, num_positions=30, min_pos_pct=1.0, max_pos_pct=10.0
                 )
-                if not curated_port.empty: metric_value = pragati.compute_portfolio_return(curated_port, latest_prices_df)
+                if not curated_port.empty: metric_value = core.compute_portfolio_return(curated_port, latest_prices_df)
             else:
                 metric_value = performance.get('strategy', {}).get('System_Curated', {}).get('metrics', {}).get(performance_metric, 0)
             lookback_performances.append(metric_value)
@@ -450,7 +450,7 @@ def main():
     st.title("Backtest Engine - Analytics & Optimization")
     st.sidebar.title("⚙️ Controls")
     analysis_mode = st.sidebar.radio("Select Analysis Mode", ["Backtest Simulation", "Lookback Sensitivity Analysis"])
-    all_historical_data = pragati.load_historical_data()
+    all_historical_data = core.load_historical_data()
     if not all_historical_data: st.error("No historical data found."); return
     historical_data_map = {d.strftime('%Y-%m-%d'): df for d, df in all_historical_data}
     available_dates_str = sorted(historical_data_map.keys(), reverse=True)
@@ -580,7 +580,7 @@ def main():
             analysis_date_str = st.sidebar.selectbox("Select Analysis Date", available_dates_str, help="The date on which to generate the portfolio.")
             analysis_dates = [analysis_date_str]
             selected_mix = st.sidebar.selectbox("2. Select Market Mix", options=list(PORTFOLIO_STYLES[selected_style]["mixes"].keys()))
-            static_strategies_to_test = pragati.resolve_mix(selected_style, selected_mix)
+            static_strategies_to_test = core.resolve_mix(selected_style, selected_mix)
         else: # A/D Ratio Threshold
             st.sidebar.markdown("### A/D Ratio Trigger"); ad_file = st.sidebar.file_uploader("Upload A/D Ratio File", type=['xlsx', 'xls']); ad_threshold = st.sidebar.number_input("A/D Ratio Threshold", value=0.7, help="Find dates where A/D Ratio was BELOW this value.")
             if ad_file:
