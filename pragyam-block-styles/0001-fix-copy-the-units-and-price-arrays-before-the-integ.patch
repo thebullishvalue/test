@@ -1,0 +1,48 @@
+From 3f5918b80f6af1e299a6c95d74e627fb6d94c747 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 14:54:31 +0000
+Subject: [PATCH 1/2] fix: copy the units and price arrays before the
+ integer-lot top-up
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+pandas 3's copy-on-write returns a read-only view from `to_numpy()`, so
+the integer-lot top-up in `compute_nco_portfolio` — which writes into
+`_units` in place, one share at a time — raises
+
+    ValueError: assignment destination is read-only
+
+on pandas 3.0.5. Verified pre-existing: the same traceback reproduces on
+pristine HEAD at nco.py:1070, with no other changes in the tree. Passing
+`copy=True` materialises the arrays the loop is entitled to mutate.
+
+This commit is independent of anything else on this branch and can be
+dropped on its own if the deployment pins pandas 2.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016ViFoUTVtjhnqQx1s7s9mH
+---
+ nco.py | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/nco.py b/nco.py
+index 161d98b..bda8ab5 100644
+--- a/nco.py
++++ b/nco.py
+@@ -1030,7 +1030,11 @@ def compute_nco_portfolio(history: Sequence[Tuple[object, pd.DataFrame]],
+     # invested book. The leftover is spent one share at a time on the holding furthest
+     # below its target value, never past the position cap, until no further share is
+     # affordable (the v12.2 audit).
+-    _units, _px_u = out["units"].to_numpy(dtype=float), out["price"].to_numpy(dtype=float)
++    # copy=True because pandas 3's copy-on-write returns a READ-ONLY view here, and
++    # the integer-lot top-up below writes into these arrays in place. Without the
++    # copy the write raises ValueError: assignment destination is read-only.
++    _units = out["units"].to_numpy(dtype=float, copy=True)
++    _px_u = out["price"].to_numpy(dtype=float, copy=True)
+     _target = capital * out["weightage_pct"].to_numpy(dtype=float) / 100.0
+     _cap_value = max(cap_eff, 1.0 / len(out)) * capital + 1e-9
+     _cash = float(capital - (_units * _px_u).sum())
+-- 
+2.43.0
+

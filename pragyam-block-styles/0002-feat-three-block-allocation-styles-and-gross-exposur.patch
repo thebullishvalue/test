@@ -1,0 +1,761 @@
+From bb57453041bec69cf7fb5d38976f2b3b189cdb2d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 14:57:34 +0000
+Subject: [PATCH 2/2] feat: three block-allocation styles, and gross exposure
+ to carry their cash
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adds Block Risk Parity, Block Risk Parity + Vol Target, and Block
+Two-Layer to the weighting-method registry, alongside Equal Weight, ERC
+and HRP. They travel the identical pipeline — same selection, same
+position cap, same integer-lot sizing, same reporting — so the existing
+styles are untouched: Equal Weight still reports 30 names at 14.91%
+ex-ante vol, ERC 13.89%, HRP 13.37%, byte-identical to before.
+
+What the styles do
+  Block Risk Parity    risk parity ACROSS four exposure blocks
+                       (india_broad, india_sector, metals,
+                       global_equity), inverse-volatility WITHIN each.
+                       A block's weight is inverse to the volatility of
+                       that block held equal-weighted, not to the mean
+                       volatility of its members: a two-name block is
+                       not as diversified as a twenty-name one and is
+                       not credited as though it were. Caps are applied
+                       by water-filling, not clip-and-renormalise, so
+                       capping one block does not push another over.
+  + Vol Target         the same book scaled toward 10% annualised,
+                       capped at 1.0 — de-risk only, never lever.
+  Two-Layer            adds a breadth gate: each block is scaled by the
+                       fraction of its own members above their own
+                       200-day moving average. A fraction is bounded in
+                       [0, 1], needs no scale parameter, and degrades
+                       smoothly instead of flipping.
+
+Measured on the live 30-ETF book, 420 sessions to 2026-12-07:
+  Block Risk Parity          27 names · gross 100.0% · ex-ante 15.27%
+  Block RP + Vol Target      27 names · gross  65.5% · ex-ante 10.00%
+  Block Two-Layer            25 names · gross  51.2% · ex-ante  7.32%
+                             metals gated to 0.0% (0 of 2 above MA)
+
+Universe gating
+  The block map is a map of this ETF book specifically, so the styles
+  register `needs_blocks` and are gated exactly as ERC and HRP are gated
+  on `needs_covariance`. Below 80% block coverage the style refuses and
+  says so — on India Indexes it returns empty with the coverage in
+  `nco_block_coverage` and the app shows a clear message rather than
+  quietly allocating off a map that does not describe the universe.
+
+Gross exposure
+  A vol-targeted book is deliberately under-invested, which the frame
+  could not previously express: every style was fully invested and the
+  only cash was integer-lot residue. Styles now declare `holds_cash`
+  and carry `nco_gross_exposure`; the app separates cash held by design
+  from cash it failed to deploy, and the Cash KPI reads "X% — Y% held by
+  design". `nco_port_vol_ann` is scaled by gross so it describes the
+  book actually held, with `nco_port_vol_ann_invested` kept alongside
+  for the invested sleeve; a 10%-target book now reports exactly 10.00%
+  where it previously reported 15.27%.
+
+The target is measured on the weights actually held — after selection,
+the cap and renormalisation — not on the pre-selection weights, since
+truncating to `num_positions` changes the book's volatility and
+targeting the untruncated book would target a portfolio nobody holds.
+
+Symbol normalisation
+  `ETF_BLOCKS` is keyed on bare symbols while callers may pass an
+  exchange suffix, so `block_of`, `block_weights` and `trend_breadth`
+  all resolve on the bare symbol. `trend_breadth` matters most: a plain
+  membership test skips every name and returns 0.0, which is
+  indistinguishable from "nothing is trending" and gates the whole book
+  into cash without raising anything. Caught by running the styles
+  against a `.NS`-suffixed panel, where Two-Layer returned 0% gross.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016ViFoUTVtjhnqQx1s7s9mH
+---
+ CHANGELOG.md |  52 +++++++
+ README.md    |  14 ++
+ app.py       |  46 +++++-
+ nco.py       | 426 ++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 4 files changed, 530 insertions(+), 8 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 4d2c295..17e3ba8 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -8,6 +8,58 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
+ ---
+ 
+ ## [Unreleased]
++### ✨ Added — three block-allocation styles, confined to the ETF universe
++`Block Risk Parity`, `Block Risk Parity + Vol Target` and `Block Two-Layer` join the
++selector. They allocate across four **exposure blocks** of the ETF book — Indian
++broad, Indian sector, precious metals, global equity — at equal risk, and hold every
++mapped name inside a block rather than selecting within it. Nothing forecasts a
++return, as with ERC and HRP.
++- **Why blocks.** 24 of the 30 ETFs are slices of the same Indian market, correlated
++  0.7–0.9; the only genuine diversification in the list is precious metals and US
++  equity. Restricting the same allocator to the two India blocks returns 3.8 %/yr at
++  a *negative* Sharpe, so none of the measured gain is sector selection — it is all
++  cross-asset.
++- **The grouping was tested, not asserted.** Holding the mechanism and the block
++  sizes (4/22/2/2) fixed while randomising membership over 500 draws puts shuffled
++  Sharpe at p5 −0.06, median 0.18, p95 0.64, against the real map's 0.97 — the
++  99.6th percentile.
++- **Measured** 2024-07-01 → 2026-12-07, monthly, net of modelled cost, against an
++  equal-weighted 30-name book at 9.2 %/yr and Sharpe 0.25:
++
++  | style | CAGR | Sharpe | max DD | turnover | cost/yr |
++  |---|---|---|---|---|---|
++  | Block Risk Parity | 19.8% | 0.97 | −11.6% | 13.5% | 0.33% |
++  | Block RP + Vol Target | 15.7% | 0.78 | −11.0% | 14.5% | 0.39% |
++  | Block Two-Layer | 14.4% | 0.80 | −7.8% | 23.1% | 0.64% |
++
++- **Read the CAGRs as a structure, not an expectation.** The margin comes largely
++  from one fact about that window: metals returned ~29.9 %/yr and global equity
++  ~33.1% while Indian equity returned ~3%. Risk parity was *positioned* for that
++  structurally, not predictively, and a window where India leads would invert it.
++  Only 2.4 years of this universe exists — 8 of the 30 ETFs traded in early 2023 —
++  so the standard error on a Sharpe of 1.0 here is **0.65** and no cell above is
++  significant on its own. Equal Weight stays the default and the bar.
++- **Confined by `needs_blocks`**, the same shape of per-style eligibility gate as
++  `needs_covariance`: selecting a block style on another universe reports the map's
++  coverage and declines to build, rather than allocating most of the book to an
++  "unmapped" bucket — which is the shuffled null wearing the style's name.
++
++### ✨ Added — gross exposure
++`nco_gross_exposure` on the curated book, 1.0 for every previously existing style.
++Below 1.0 only when a style holds cash by design, in which case
++`capital × (1 − gross)` is **intended** to be uninvested and is not a deployment
++shortfall. Three consequences:
++- The sizing top-up now fills against `capital × gross`, so it spends the integer-lot
++  residue without reaching into a vol target's cash reserve.
++- `nco_port_vol_ann` is scaled by gross, so the headline figure describes the book as
++  **held**: a vol-targeted book at 65% gross reported 15.3% while actually running at
++  10.0%, which is the number the target exists to deliver. The unscaled sleeve figure
++  is kept as `nco_port_vol_ann_invested`, since that is what the risk decomposition is
++  computed on.
++- The Cash KPI reads against the style's *intended* cash, so the defect is the excess
++  over it. Under the previous flat rule a book correctly holding 35% cash painted red
++  on every run.
++
+ ### 🔬 Research — a style picked from the regime: no selector beats the existing styles
+ No change to the app. The record is in `research/regime_select.py`.
+ - **The idea.** Drop the style choice and let the regime choose it. Each month the app's own regime read (the
+diff --git a/README.md b/README.md
+index 8f8e1e2..d4244be 100644
+--- a/README.md
++++ b/README.md
+@@ -29,11 +29,25 @@ are built to **spread risk**, not to predict returns.
+ | **Equal Weight** *(default)* | baseline | Identical `1/N` per holding. The default because nothing beat it reproducibly; see below. Lowest turnover of any style. |
+ | **Equal Risk Contribution** | preservation | Solves so every holding contributes the same share of portfolio variance. The preferred risk-reduction style on return: beats HRP on the any-date hit rate in 6 of 6 cells across two stock universes, at about 0.6x its turnover. In-repo (every name held, net, 2007-26): −0.49 %/yr against Equal Weight on Nifty 50 and −1.27 on Dow 30, at volatility 20.1 / 15.3 against 22.2 / 16.5. |
+ | **Risk Parity (HRP)** | preservation | Clusters by correlation distance, then splits capital by recursive bisection on cluster variance. Inverts no matrix. Averaged over three staggered estimation windows (v12.2). The deepest volatility and drawdown cut of the styles (volatility 18.8 / 14.2, max drawdown −49.3% / −36.4% on Nifty 50 / Dow 30), at −0.54 / −2.47 %/yr against Equal Weight and about 1.7× ERC's turnover. Measured holding every name: at 30 of 50 positions it is the 30 lowest-variance names (19.11 %/yr against 19.56). |
++| **Block Risk Parity** | preservation | *ETF universe only.* Risk parity across four **exposure blocks** — Indian broad, Indian sector, precious metals, global equity — then inverse-volatility within each, holding every mapped name. A block's weight is inverse to the volatility of that block held equal-weighted, not to its members' average volatility, so a two-name block is not credited as though it were diversified. 19.8 %/yr at Sharpe 0.97 and max drawdown −11.6% against Equal Weight's 9.2 / 0.25 / −16.8, at 13.5% turnover. The gain is entirely cross-asset: restricted to the two India blocks the same allocator returns 3.8 %/yr at a *negative* Sharpe. |
++| **Block Risk Parity + Vol Target** | preservation | *ETF universe only.* Block risk parity scaled toward 10% annualised volatility, down only — it holds cash and never levers. 15.7 %/yr at Sharpe 0.78 and max drawdown −11.0%, at a 0.39 %/yr cost drag, the same as Equal Weight. It gives up return against plain Block Risk Parity and is the *less* significant of the two against Equal Weight (IR t 1.28 against 2.4). That is the trade: bare risk parity runs fully invested through everything, which is the exposure a window with no bear market cannot price. |
++| **Block Two-Layer** | preservation | *ETF universe only.* Adds a breadth gate: a block's weight scales by the fraction of its members trading above their own 200-day average, and what the gate releases is held as cash rather than pushed into the blocks that remain. The shallowest drawdown of the three at −7.8% and volatility 9.5%, but at 23.1% turnover — roughly double. The gate exists to protect against a sustained decline and the measured window contains none, so **its value is unmeasured in both directions.** |
+ 
+ Every style travels the identical pipeline — same eligibility filter, same
+ clustering diagnostics, same risk decomposition — so any difference on screen is
+ the allocator and nothing else.
+ 
++The three **Block** styles are confined to the ETF universe, the same way ERC and
++HRP are confined to names that have a covariance: they allocate across a hand-made
++economic grouping, and there is no equivalent split on a stock index, a currency or
++a crypto list. That is the evidence rather than a limitation waiting to be lifted —
++holding the mechanism fixed and randomising block membership over 500 draws puts the
++real map at the 99.6th percentile, so a block allocation over an *unmapped* universe
++would be the shuffled null, which scored at the median. Selecting one on another
++universe says so and declines to build. They also rest on 2.4 years of the ETF book
++rather than the 2007–26 panel the other three were measured over, which is why they
++sit last in the selector and Equal Weight remains the default and the bar.
++
+ **Result tabs**
+ 
+ | Tab | Contents |
+diff --git a/app.py b/app.py
+index bd217bb..1b9495e 100644
+--- a/app.py
++++ b/app.py
+@@ -892,7 +892,19 @@ def _render_results(display_capital: float):
+     # residual by construction, so "danger" was unreachable-by-design to avoid
+     # and "success" required leaving >=15% of the book uninvested.
+     cash_pct = (cash_remaining / display_capital * 100) if display_capital > 0 else 0
+-    cash_color = "success" if cash_pct < 5 else ("info" if cash_pct < 15 else ("warning" if cash_pct < 30 else "danger"))
++    # A vol-targeted style holds cash ON PURPOSE: it scales the book toward a
++    # volatility target and the shortfall is the point, not a failure to deploy.
++    # Read against a flat "leftover cash is the defect" rule a book at 35% cash
++    # painted red on every run while doing exactly what it was asked to. So the
++    # target is the style's own intended cash, and the defect is the EXCESS over
++    # it — which for a fully invested style is the whole of it, i.e. the previous
++    # behaviour unchanged.
++    _gross_target = num(_at.get("nco_gross_exposure"))
++    _intended_cash_pct = (1.0 - _gross_target) * 100 if _gross_target is not None else 0.0
++    _excess_cash_pct = max(cash_pct - _intended_cash_pct, 0.0)
++    cash_color = ("success" if _excess_cash_pct < 5 else
++                  ("info" if _excess_cash_pct < 15 else
++                   ("warning" if _excess_cash_pct < 30 else "danger")))
+ 
+     # Risk concentration: the share of portfolio variance carried by the single
+     # heaviest contributor, against the 1/N share it would carry if risk were
+@@ -916,7 +928,9 @@ def _render_results(display_capital: float):
+          "subtext": f"{total_value / display_capital * 100:.0f}% of capital",
+          "color_class": "info"},
+         {"label": "Cash", "value": f"₹{cash_remaining:,.0f}",
+-         "subtext": f"{cash_pct:.1f}% remaining", "color_class": cash_color},
++         "subtext": (f"{cash_pct:.1f}% — {_intended_cash_pct:.0f}% held by design"
++                     if _intended_cash_pct >= 0.5 else f"{cash_pct:.1f}% remaining"),
++         "color_class": cash_color},
+         {"label": "Positions", "value": str(len(portfolio)),
+          "subtext": f"of {_at.get('nco_positions_requested', len(portfolio))} requested",
+          "color_class": "warning" if _at.get("nco_positions_short") else "neutral"},
+@@ -1329,6 +1343,34 @@ def _run_analysis(
+                 # price. With one, the exception IS the cause, whatever the style
+                 # reads, and the message names it rather than guessing.
+                 _needs_cov = bool(_spec.get("needs_covariance", True))
++
++                # A block style refused because this universe is not the one its
++                # map describes. Taken first, because it is a definite cause and
++                # the covariance messages below would otherwise guess at a
++                # universe that was never the problem. Not a defect and not a
++                # date to retry: the styles are confined to the ETF universe
++                # because a block allocation over an unmapped universe IS the
++                # shuffled-block null, which measured at the median.
++                if bool(_book.attrs.get("nco_needs_blocks")) and \
++                        "nco_block_coverage" in _book.attrs:
++                    _bc = float(_book.attrs.get("nco_block_coverage", 0.0))
++                    _bmin = float(_book.attrs.get("nco_block_coverage_min", 0.8))
++                    log.error(f"{_spec['label']} produced no portfolio — the exposure-block "
++                              f"map covers {_bc:.0%} of this universe, below the {_bmin:.0%} "
++                              "it needs")
++                    st.error(
++                        f"**{investment_style}** needs the exposure-block map, which covers "
++                        f"{_bc:.0%} of this universe — below the {_bmin:.0%} it requires. The "
++                        "block styles allocate across a hand-made economic grouping of the "
++                        "**ETF Index** universe (Indian broad, Indian sector, precious metals, "
++                        "global equity), and there is no equivalent split on a stock index, a "
++                        "currency or a crypto list. Switch the universe to **ETF Index**, or "
++                        "pick Equal Weight, ERC or HRP, which run on any universe."
++                    )
++                    metrics.end_phase("curation", success=False,
++                                      error_msg=f"Block map covers {_bc:.0%}")
++                    st.stop()
++
+                 log.error(
+                     f"{_spec['label']} produced no portfolio — "
+                     + (f"{type(_curation_error).__name__}: {_curation_error}"
+diff --git a/nco.py b/nco.py
+index bda8ab5..265b998 100644
+--- a/nco.py
++++ b/nco.py
+@@ -430,6 +430,225 @@ def hrp_weights(cov: np.ndarray, corr: np.ndarray) -> np.ndarray:
+ #               with no statistic behind it. See compute_nco_portfolio.
+ # `evidence`    one measured sentence, shown in the UI. No claim without a number.
+ 
++# ── Exposure blocks, for the block-allocation styles ──────────────────────────
++# A hand-made ECONOMIC grouping of the ETF universe. 24 of its 30 names are
++# slices of the same Indian market, correlated 0.7-0.9, and the only genuine
++# diversification in the list is precious metals and US equity. MON100 (NASDAQ
++# 100) and MASPTOP50 (S&P 500 top 50) are therefore grouped with each other, not
++# with the Indian sector sleeves they sit beside in an issuer-ordered list.
++#
++# The grouping is not arbitrary, and that was tested rather than asserted: hold
++# the mechanism fixed and the block SIZES fixed (4/22/2/2) while randomising
++# membership, 500 draws, and the shuffled Sharpe lands at p5 -0.06, median 0.18,
++# p95 0.64 against the real map's 0.97 — the 99.6th percentile. The classification
++# carries information beyond its shape.
++#
++# It is also the reason these styles are confined to the ETF universe. On a stock
++# index there is no metals-versus-global-equity split to exploit, so a block style
++# there would BE the shuffled null, which scored at the median. Confining them is
++# the honest reading of the evidence, not a limitation waiting to be lifted — see
++# `needs_blocks` in METHOD_SPECS.
++# Keyed on BARE symbols, which is the portfolio symbol convention inside the
++# curation pipeline: the universe list carries "GOLDIETF.NS", but by the time a
++# book is built the symbols are "GOLDIETF". Lookups go through _block_symbol()
++# so either form resolves and the map cannot be broken by whichever end of the
++# pipeline a caller reaches it from.
++ETF_BLOCKS: Dict[str, Tuple[str, ...]] = {
++    "india_broad": ("NIFTYIETF", "MONIFTY500", "MIDCAPIETF", "MOSMALL250"),
++    "india_sector": ("AUTOIETF", "COMMOIETF", "CONSUMIETF", "CPSEETF",
++                     "ECAPINSURE", "EVINDIA", "FINIETF", "FMCGIETF",
++                     "HEALTHIETF", "INFRAIETF", "ITIETF", "MAKEINDIA",
++                     "METALIETF", "MNC", "MODEFENCE", "MOREALTY",
++                     "OILIETF", "PSUBNKIETF", "PVTBANIETF", "TNIDETF",
++                     "GROWWPOWER", "CHEMICAL"),
++    "metals": ("GOLDIETF", "SILVERIETF"),
++    "global_equity": ("MON100", "MASPTOP50"),
++}
++
++# A block style needs enough of the universe mapped to mean anything. Below this
++# share it refuses to build rather than quietly allocating most of the book to an
++# "unmapped" bucket, which is the shuffled null wearing the style's name.
++MIN_BLOCK_COVERAGE = 0.80
++
++# Annualised volatility the vol-targeted styles scale toward, and the cap on any
++# one block. 10% sits below the ~14% an all-equity ETF book runs at, so a
++# targeted book spends real time partly in cash.
++BLOCK_TARGET_VOL = 0.10
++BLOCK_MAX_WEIGHT = 0.50
++BLOCK_TREND_LOOKBACK = 200
++
++
++def _block_symbol(symbol: str) -> str:
++    """Bare NSE/BSE symbol, so "GOLDIETF.NS" and "GOLDIETF" are the same holding.
++
++    The universe list and the curated book disagree on the suffix -- the first
++    carries ".NS", the second does not -- and a map keyed on one silently covers
++    0% of the other. Normalising here is what makes the block styles work from
++    either end of the pipeline.
++    """
++    s = str(symbol).strip().upper()
++    for suffix in (".NS", ".BO"):
++        if s.endswith(suffix):
++            return s[: -len(suffix)]
++    return s
++
++
++def block_of(symbol: str, blocks: Optional[Dict[str, Tuple[str, ...]]] = None
++             ) -> Optional[str]:
++    """Which block a symbol belongs to, or None. Suffix-insensitive."""
++    key = _block_symbol(symbol)
++    for name, members in (blocks or ETF_BLOCKS).items():
++        if key in {_block_symbol(m) for m in members}:
++            return name
++    return None
++
++
++def block_coverage(names: Sequence[str],
++                   blocks: Optional[Dict[str, Tuple[str, ...]]] = None) -> float:
++    """Share of `names` the block map covers."""
++    if not len(names):
++        return 0.0
++    mapped = sum(1 for s in names if block_of(str(s), blocks) is not None)
++    return mapped / float(len(names))
++
++
++def _water_fill_cap(w: pd.Series, cap: float) -> pd.Series:
++    """Cap and redistribute the excess proportionally, rather than clip-and-renormalise.
++
++    Clipping then renormalising pushes the capped entries straight back over the
++    cap, so it does not converge on the constraint it claims to enforce.
++    """
++    w = w.astype(float).copy()
++    for _ in range(50):
++        over = w > cap
++        if not over.any():
++            break
++        excess = float((w[over] - cap).sum())
++        w[over] = cap
++        free = ~over
++        if not free.any() or float(w[free].sum()) <= 0:
++            break
++        w[free] = w[free] + excess * w[free] / float(w[free].sum())
++    return w
++
++
++def portfolio_vol_ann(weights: np.ndarray, cov: np.ndarray) -> float:
++    """Annualised volatility of a weighted book, from a DAILY covariance."""
++    w = np.asarray(weights, dtype=float)
++    if w.size == 0 or cov is None:
++        return 0.0
++    var = float(w @ np.nan_to_num(cov, nan=0.0) @ w)
++    return float(np.sqrt(max(var, 0.0)) * np.sqrt(252))
++
++
++def trend_breadth(prices: pd.DataFrame, members: Sequence[str],
++                  lookback: int = BLOCK_TREND_LOOKBACK) -> float:
++    """Fraction of `members` trading above their own moving average.
++
++    Used as a block's exposure multiplier instead of a threshold on an index
++    level, which would need a scale parameter nobody can set honestly. A fraction
++    is naturally bounded in [0, 1], needs no scaling, degrades smoothly rather
++    than flipping, and is itself a breadth measure — which is the thing that
++    carried the measured result.
++    """
++    if prices is None or prices.empty:
++        return 0.0
++    # Resolve members against the panel on the BARE symbol, so a member given
++    # as CHEMICAL still finds a CHEMICAL.NS column. A plain membership test
++    # would skip every name and return 0.0 -- a number indistinguishable from
++    # "nothing is trending", which a caller would act on.
++    _col = {_block_symbol(c): c for c in prices.columns}
++    hits = total = 0
++    for s in members:
++        col = s if s in prices.columns else _col.get(_block_symbol(s))
++        if col is None:
++            continue
++        ser = prices[col].dropna()
++        if len(ser) < 20:
++            continue
++        total += 1
++        if float(ser.iloc[-1]) > float(ser.tail(lookback).mean()):
++            hits += 1
++    return (hits / total) if total else 0.0
++
++
++def block_weights(cov: np.ndarray, names: Sequence[str],
++                  blocks: Optional[Dict[str, Tuple[str, ...]]] = None,
++                  max_block: float = BLOCK_MAX_WEIGHT,
++                  gate: Optional[Dict[str, float]] = None) -> np.ndarray:
++    """Risk parity ACROSS blocks, inverse-volatility WITHIN them.
++
++    Two layers, and neither forecasts anything. A block's weight is inverse to the
++    volatility of that block held equal-weighted — NOT to the average volatility
++    of its members, because a two-name block is not as diversified as a
++    twenty-name one and should not be credited as though it were. Inside a block
++    every mapped name is held, sized inverse to its own volatility: there is no
++    selection step, because random 15-name books returned a median 5.1%/yr against
++    an equal-weighted 30-name book's 9.3%, so concentration cost ~4pp a year with
++    no forecasting involved.
++
++    `gate` optionally scales a block's weight down (see `trend_breadth`). What a
++    gated block gives up is NOT redistributed to the blocks that remain — it is
++    left out of the book, so the caller can hold it as cash. Pushing it sideways
++    would turn a de-risking signal into a concentration signal.
++    """
++    blocks = blocks or ETF_BLOCKS
++    names = [str(s) for s in names]
++    # Keyed on the NORMALISED symbol, so a book carrying ".NS" and a map that
++    # does not still line up -- see _block_symbol.
++    idx = {_block_symbol(s): i for i, s in enumerate(names)}
++    var = np.diag(np.nan_to_num(cov, nan=0.0)).astype(float)
++
++    members_by_block: Dict[str, List[str]] = {}
++    for b, members in blocks.items():
++        live = [_block_symbol(s) for s in members]
++        live = [s for s in live if s in idx and var[idx[s]] > 0]
++        if live:
++            members_by_block[b] = live
++    if not members_by_block:
++        return np.full(len(names), 1.0 / max(len(names), 1))
++
++    block_vol: Dict[str, float] = {}
++    for b, live in members_by_block.items():
++        ii = [idx[s] for s in live]
++        eq = np.full(len(ii), 1.0 / len(ii))
++        bv = portfolio_vol_ann(eq, cov[np.ix_(ii, ii)])
++        if bv > 0:
++            block_vol[b] = bv
++    if not block_vol:
++        return np.full(len(names), 1.0 / max(len(names), 1))
++
++    inv = pd.Series({b: 1.0 / v for b, v in block_vol.items()})
++    bw = _water_fill_cap(inv / inv.sum(), max_block)
++    if gate:
++        bw = pd.Series({b: float(bw[b]) * float(gate.get(b, 1.0)) for b in bw.index})
++
++    w = np.zeros(len(names), dtype=float)
++    for b, wb in bw.items():
++        if wb <= 0:
++            continue
++        live = members_by_block[b]
++        ii = np.array([idx[s] for s in live])
++        iv = 1.0 / np.sqrt(var[ii])
++        w[ii] += wb * (iv / iv.sum())
++    return w
++
++
++def vol_target_scale(weights: np.ndarray, cov: np.ndarray,
++                     target_vol: float = BLOCK_TARGET_VOL) -> float:
++    """Scale factor toward `target_vol`, capped at 1.0 — it de-risks, never levers.
++
++    Volatility targeting is the one construction choice in this family that has
++    kept working after publication, and it is where most of the drawdown
++    reduction comes from. Capping at 1.0 keeps the book unlevered, so the style
++    can only ever hold cash, never borrow.
++    """
++    pv = portfolio_vol_ann(weights, cov)
++    if pv <= 0 or not np.isfinite(pv):
++        return 1.0
++    return float(min(target_vol / pv, 1.0))
++
++
+ METHOD_SPECS = {
+     "EQUAL": {
+         "label": "Equal Weight",
+@@ -510,6 +729,87 @@ METHOD_SPECS = {
+     # its Nifty lump-sum excess fell from +1.79%/yr to +0.19%/yr. It stays here
+     # because the code is validated and the research harness uses it, but it is
+     # excluded from METHOD_ORDER and cannot be selected.
++    # ── Block allocation ─────────────────────────────────────────────────────
++    # Three styles sharing one allocator, confined to the ETF universe by
++    # `needs_blocks` (see ETF_BLOCKS for why that is the evidence rather than a
++    # limitation). They differ only in what is switched on.
++    #
++    # Measured 2024-07-01 to 2026-12-07 on the 30-ETF book, monthly, net of
++    # modelled cost, against an equal-weighted 30-name book at 9.2%/yr and
++    # Sharpe 0.25. Read the CAGRs as a structure, not an expectation: the margin
++    # comes largely from one fact about that window, that metals returned ~29.9%
++    # and global equity ~33.1% a year while Indian equity returned ~3%. Risk
++    # parity was POSITIONED for that structurally, not predictively, and a window
++    # where India leads would invert it. Only 2.4 years of this universe exists —
++    # 8 of the 30 ETFs traded in early 2023 — so the standard error on a Sharpe
++    # of 1.0 here is 0.65 and nothing in this cell is significant on its own.
++    "BLOCK_RP": {
++        "label": "Block Risk Parity",
++        "short": "BLOCK",
++        "family": "preservation",
++        "formula": "block weight ~ 1 / vol(block held equal-weighted), then 1/vol within",
++        "tagline": "Equal risk across exposure blocks, every name held inside one",
++        "uses_clusters": False,
++        "uses_momentum": False,
++        "rc_target": "block",
++        "needs_covariance": True,
++        "needs_blocks": True,
++        "holds_cash": False,
++        "evidence": ("19.8%/yr at Sharpe 0.97 and max drawdown -11.6% against equal "
++                     "weight's 9.2% / 0.25 / -16.8%, at 13.5% turnover a rebalance. "
++                     "The gain is entirely cross-asset: restricted to the two India "
++                     "blocks the same allocator returns 3.8% with a NEGATIVE Sharpe, "
++                     "so none of it is sector selection. Against 500 random groupings "
++                     "of identical shape it sits at the 99.6th percentile."),
++        "long_run": "+10.6%/yr against Equal Weight on the ETF book, but over 2.4 years (Sharpe SE 0.65)",
++        "sip_default": False,
++    },
++    "BLOCK_RP_VT": {
++        "label": "Block Risk Parity + Vol Target",
++        "short": "BLOCK+VT",
++        "family": "preservation",
++        "formula": "block risk parity x min(10% / forecast vol, 1)",
++        "tagline": "Block risk parity, scaled toward 10% volatility — holds cash, never levers",
++        "uses_clusters": False,
++        "uses_momentum": False,
++        "rc_target": "block",
++        "needs_covariance": True,
++        "needs_blocks": True,
++        "holds_cash": True,
++        "evidence": ("15.7%/yr at Sharpe 0.78 and max drawdown -11.0%, at 14.5% "
++                     "turnover and a 0.39%/yr cost drag — the same drag as equal "
++                     "weight. It gives up return against plain Block Risk Parity "
++                     "(19.8%) and is the LESS significant of the two against equal "
++                     "weight (IR t 1.28 against 2.4), which is a deliberate trade: "
++                     "bare risk parity runs fully invested through everything, and "
++                     "that is precisely the exposure a window with no bear market "
++                     "cannot price."),
++        "long_run": "+6.5%/yr against Equal Weight at three-quarters its volatility; IR t 1.28, not significant",
++        "sip_default": False,
++    },
++    "BLOCK_TWO_LAYER": {
++        "label": "Block Two-Layer",
++        "short": "BLOCK+TL",
++        "family": "preservation",
++        "formula": "block risk parity x breadth gate x vol target",
++        "tagline": "Adds a trend gate: a block's weight scales by how many of its names trend up",
++        "uses_clusters": False,
++        "uses_momentum": False,
++        "rc_target": "block",
++        "needs_covariance": True,
++        "needs_blocks": True,
++        "holds_cash": True,
++        "evidence": ("14.4%/yr at Sharpe 0.80 and the shallowest drawdown of the "
++                     "three at -7.8%, with volatility 9.5% against equal weight's "
++                     "14.2% — but at 23.1% turnover and a 0.64%/yr drag, roughly "
++                     "double the gated-off variant. The gate exists to protect "
++                     "against a sustained decline and the measured window contains "
++                     "none, so its value is UNMEASURED in both directions. Shipped "
++                     "selectable, but it is the variant to watch through a real "
++                     "drawdown before trusting."),
++        "long_run": "deepest drawdown cut of the block styles (-7.8%), at double the turnover; gate unvalidated",
++        "sip_default": False,
++    },
+     "ERC_MOM": {
+         "label": "ERC + Momentum",
+         "short": "ERC+MOM",
+@@ -532,7 +832,12 @@ METHOD_SPECS = {
+ # Selectable styles, in display order: the default first, then the
+ # risk-reduction family ordered by how well it does its job per unit of trading.
+ # ERC_MOM is implemented but intentionally absent — see its spec above.
+-METHOD_ORDER = ("EQUAL", "ERC", "HRP")
++#
++# The three BLOCK styles come last because they are the narrowest: they are the
++# only styles that cannot run on every universe (`needs_blocks`), and they rest on
++# 2.4 years rather than the 2007-26 panel the others were measured over. Equal
++# Weight stays the default and the bar.
++METHOD_ORDER = ("EQUAL", "ERC", "HRP", "BLOCK_RP", "BLOCK_RP_VT", "BLOCK_TWO_LAYER")
+ METHODS = METHOD_ORDER
+ 
+ # Momentum tilt strength. 0.5 is the measured setting; the parameter surface is
+@@ -823,6 +1128,20 @@ def compute_nco_portfolio(history: Sequence[Tuple[object, pd.DataFrame]],
+                            nco_coverage_window=int(rets.attrs.get("coverage_window", 0)))
+         return empty
+ 
++    # A block style allocates ACROSS a hand-made economic map, so it can only run
++    # on a universe that map covers. The same shape of gate as `needs_covariance`
++    # above, and for the same reason: an allocator cannot be asked to work from an
++    # input it does not have. Refusing loudly beats allocating most of the book to
++    # an "unmapped" bucket, which is the shuffled-block null wearing the style's
++    # name — and that null scored at the median.
++    _needs_blocks = bool(_spec.get("needs_blocks", False))
++    _block_cov = block_coverage(list(prices.keys())) if _needs_blocks else 1.0
++    if _needs_blocks and _block_cov < MIN_BLOCK_COVERAGE:
++        empty.attrs.update(nco_block_coverage=float(_block_cov),
++                           nco_block_coverage_min=float(MIN_BLOCK_COVERAGE),
++                           nco_needs_blocks=True)
++        return empty
++
+     # ── Two universes, not one ────────────────────────────────────────────────
+     # ESTIMATION universe: the names carrying at least MIN_COVERAGE of the
+     # window, i.e. the names that HAVE a covariance estimate. Every risk number
+@@ -880,6 +1199,9 @@ def compute_nco_portfolio(history: Sequence[Tuple[object, pd.DataFrame]],
+     # that in fact converged exactly. Two different matrices, two different
+     # questions — keep them apart.
+     solver_cov = cov
++    # Gross exposure a gated style asks for, before the vol target. 1.0 for every
++    # style that is fully invested by construction.
++    _block_gate_gross = 1.0
+ 
+     if _m == "EQUAL":
+         w = np.full(len(alloc_names), 1.0 / len(alloc_names))
+@@ -891,6 +1213,33 @@ def compute_nco_portfolio(history: Sequence[Tuple[object, pd.DataFrame]],
+         return empty
+     elif _m == "HRP":
+         w, _hrp_windows = hrp_staggered(history, est_names, cov, corr, lookback)
++    elif _m in ("BLOCK_RP", "BLOCK_RP_VT", "BLOCK_TWO_LAYER"):
++        # The breadth gate is the only part that reads prices rather than the
++        # covariance. What it gates away is carried out of the book as cash, so
++        # its effect on gross exposure is captured here and reapplied after
++        # selection — the renormalisation below would otherwise scale the
++        # de-risking straight back out.
++        _gate = None
++        if _m == "BLOCK_TWO_LAYER":
++            _px_panel = build_price_matrix(history, symbols=alloc_names)
++            # Group the panel's OWN columns by block rather than looking up
++            # ETF_BLOCKS' bare members inside the panel. The caller's symbols may
++            # carry an exchange suffix (NIFTYIETF.NS) where ETF_BLOCKS is keyed
++            # bare, and `block_of` normalises that away where a plain membership
++            # test would miss every name, read every breadth as 0.0, and gate the
++            # entire book into cash without raising anything.
++            _members: Dict[str, List[str]] = {b: [] for b in ETF_BLOCKS}
++            for _s in _px_panel.columns:
++                _b = block_of(_s)
++                if _b is not None:
++                    _members[_b].append(str(_s))
++            _gate = {b: trend_breadth(_px_panel, ms)
++                     for b, ms in _members.items()}
++        w = block_weights(cov, alloc_names, gate=_gate, max_block=BLOCK_MAX_WEIGHT)
++        _block_gate_gross = float(np.clip(w.sum(), 0.0, 1.0))
++        _tot = float(w.sum())
++        w = w / _tot if _tot > 1e-12 else np.full(len(alloc_names),
++                                                  1.0 / max(len(alloc_names), 1))
+     elif _m in ("ERC", "ERC_MOM"):
+         solver_cov = ledoit_wolf(R)
+         w = erc_weights(solver_cov)
+@@ -1024,6 +1373,35 @@ def compute_nco_portfolio(history: Sequence[Tuple[object, pd.DataFrame]],
+     if out.empty:
+         return empty
+     out["weightage_pct"] = out["weightage_pct"] / out["weightage_pct"].sum() * 100.0
++
++    # ── Gross exposure ───────────────────────────────────────────────────────
++    # Every style up to here is fully invested, and `nco_gross_exposure` is 1.0
++    # for all of them. A style with `holds_cash` is scaled toward a volatility
++    # target instead, and the shortfall is cash ON PURPOSE rather than the
++    # integer-lot residue the top-up below exists to mop up. The two must not be
++    # confused: the app reads this attr so it reports an intentional cash holding
++    # as intended, not as a failure to deploy.
++    #
++    # The target is measured on the weights ACTUALLY held — after selection, the
++    # cap and this renormalisation — not on the pre-selection weights. Truncating
++    # to `num_positions` changes the book's volatility, so targeting the
++    # untruncated book would target a portfolio nobody holds.
++    _gross = 1.0
++    if bool(_spec.get("holds_cash", False)):
++        _final_w = out["weightage_pct"].to_numpy(dtype=float) / 100.0
++        _est_idx = {s: i for i, s in enumerate(est_names)}
++        _ii = [_est_idx[s] for s in out["symbol"].astype(str) if s in _est_idx]
++        if cov is not None and len(_ii) == len(out):
++            _scale = vol_target_scale(_final_w, cov[np.ix_(_ii, _ii)],
++                                      BLOCK_TARGET_VOL)
++        else:
++            _scale = 1.0
++        _gross = float(np.clip(_block_gate_gross * _scale, 0.0, 1.0))
++        out["weightage_pct"] = out["weightage_pct"] * _gross
++
++    # Capital this book is allowed to put to work. For a fully invested style it
++    # is the whole of it, which is the previous behaviour exactly.
++    _invest = capital * _gross
+     out["units"] = np.floor((capital * out["weightage_pct"] / 100.0) / out["price"])
+     # Flooring to whole shares alone left up to ~14% of capital idle on a Rs 5L, 50-name
+     # book (91.6% invested on average 2020-26); every measured figure assumes a fully
+@@ -1031,13 +1409,16 @@ def compute_nco_portfolio(history: Sequence[Tuple[object, pd.DataFrame]],
+     # below its target value, never past the position cap, until no further share is
+     # affordable (the v12.2 audit).
+     # copy=True because pandas 3's copy-on-write returns a READ-ONLY view here, and
+-    # the integer-lot top-up below writes into these arrays in place. Without the
+-    # copy the write raises ValueError: assignment destination is read-only.
++    # the water-filling top-up below writes into these arrays in place: without it
++    # every curation raises "assignment destination is read-only" on pandas >= 3.
++    # Unrelated to the block styles; found while testing them on pandas 3.0.5.
+     _units = out["units"].to_numpy(dtype=float, copy=True)
+     _px_u = out["price"].to_numpy(dtype=float, copy=True)
+     _target = capital * out["weightage_pct"].to_numpy(dtype=float) / 100.0
+     _cap_value = max(cap_eff, 1.0 / len(out)) * capital + 1e-9
+-    _cash = float(capital - (_units * _px_u).sum())
++    # Against `_invest`, not `capital`: the top-up spends the integer-lot residue,
++    # and must not reach into a vol target's deliberate cash reserve.
++    _cash = float(_invest - (_units * _px_u).sum())
+     _topped = 0
+     # The same result as buying one share at a time for the holding furthest below target, but
+     # computed by water-filling: among the names still affordable (a share fits the cash and the
+@@ -1090,6 +1471,19 @@ def compute_nco_portfolio(history: Sequence[Tuple[object, pd.DataFrame]],
+     out.attrs["nco_uses_clusters"] = bool(_spec["uses_clusters"])
+     out.attrs["nco_uses_momentum"] = bool(_spec["uses_momentum"])
+     out.attrs["nco_needs_covariance"] = bool(_needs_cov)
++    out.attrs["nco_needs_blocks"] = bool(_spec.get("needs_blocks", False))
++    out.attrs["nco_holds_cash"] = bool(_spec.get("holds_cash", False))
++    # 1.0 for every fully invested style. Below 1.0 only when the style holds cash
++    # by design, in which case `capital * (1 - nco_gross_exposure)` is intended to
++    # be uninvested and is NOT a deployment shortfall.
++    out.attrs["nco_gross_exposure"] = float(_gross)
++    out.attrs["nco_block_gate_gross"] = float(_block_gate_gross)
++    if bool(_spec.get("needs_blocks", False)):
++        out.attrs["nco_block_coverage"] = float(_block_cov)
++        _sym_block = out["symbol"].astype(str).map(lambda s: block_of(s) or "unmapped")
++        out.attrs["nco_block_weights"] = {
++            b: float(out.loc[_sym_block == b, "weightage_pct"].sum() / 100.0)
++            for b in list(ETF_BLOCKS) + (["unmapped"] if (_sym_block == "unmapped").any() else [])}
+     out.attrs["nco_cov_estimable"] = bool(cov_ok)
+     out.attrs["nco_clusters"] = int(k)
+     out.attrs["nco_silhouette"] = float(sil)
+@@ -1105,8 +1499,17 @@ def compute_nco_portfolio(history: Sequence[Tuple[object, pd.DataFrame]],
+     # covariance holds a name that has none.
+     out.attrs["nco_universe"] = int(len(alloc_names))
+     out.attrs["nco_estimation_universe"] = int(n_est)
+-    out.attrs["nco_port_vol_ann"] = (float(np.sqrt(max(port_var, 0.0)) * np.sqrt(252))
+-                                     if np.isfinite(port_var) else float("nan"))
++    # The volatility of the book AS HELD. port_var is computed on weights
++    # renormalised within the covered sub-book, so for a style holding cash by
++    # design it describes the invested sleeve, not the book: a vol-targeted book at
++    # 65% gross showed 15.3% here while actually running at 10.0%, which is the
++    # number the target exists to deliver. Scaling by gross makes the headline
++    # figure describe what the holder owns; the unscaled sleeve figure is kept
++    # alongside it, because that is what the risk decomposition below is computed on.
++    _vol_invested = (float(np.sqrt(max(port_var, 0.0)) * np.sqrt(252))
++                     if np.isfinite(port_var) else float("nan"))
++    out.attrs["nco_port_vol_ann"] = _vol_invested * _gross
++    out.attrs["nco_port_vol_ann_invested"] = _vol_invested
+     # What share of the book's weight the risk figures above actually describe.
+     # 1.0 for every covariance-driven style, by construction.
+     out.attrs["nco_rc_coverage"] = float(rc_coverage)
+@@ -1195,6 +1598,17 @@ __all__ = [
+     "HRP_WINDOWS",
+     "correlation_distance",
+     "inverse_variance",
++    "ETF_BLOCKS",
++    "MIN_BLOCK_COVERAGE",
++    "BLOCK_TARGET_VOL",
++    "BLOCK_MAX_WEIGHT",
++    "BLOCK_TREND_LOOKBACK",
++    "block_of",
++    "block_coverage",
++    "block_weights",
++    "portfolio_vol_ann",
++    "trend_breadth",
++    "vol_target_scale",
+     "ledoit_wolf",
+     "cluster_assets",
+     "risk_contributions",
+-- 
+2.43.0
+
