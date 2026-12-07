@@ -8,6 +8,35 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ---
 
 ## [Unreleased]
+### 🔍 Measured — the three Block styles over 15 years, not 2.4
+`research/block_edge.py` runs all six styles over the 21-sleeve index panel
+`research/sip_test.py` built for the 66-idea series — the ETF book through the
+indices its funds track, 176 monthly rebalances, 2012-02 to 2026-09, the same
+accounting and the same 10 bp. Every parameter the Block styles carry was fixed
+on the fund book's 2.4 years beforehand, so the span is out of sample and six
+times longer.
+
+| style | CAGR | vol | maxDD | Sharpe | turn/mo | vs ERC |
+|---|---|---|---|---|---|---|
+| Equal Weight | 13.37 | 14.91 | −28.21 | 0.50 | 1.70 | — |
+| Equal Risk Contribution | 14.24 | 12.78 | −23.53 | 0.62 | 2.18 | — |
+| Risk Parity (HRP) | 13.83 | 12.48 | −22.52 | 0.60 | 4.42 | — |
+| Block Risk Parity | **14.70** | 12.65 | −22.99 | **0.65** | **1.82** | +0.46 t 1.03 |
+| Block RP + Vol Target | 12.10 | 11.08 | −22.99 | 0.52 | 2.99 | −2.15 t −2.52 |
+| Block Two-Layer | 9.71 | 7.50 | **−12.18** | 0.44 | 13.03 | −4.53 t −2.47 |
+
+Block Risk Parity is the best book of the six on return and Sharpe and the
+cheapest to run, and is **statistically indistinguishable from ERC**: its margin
+is entirely the cross-asset split, worth −0.28 at t −0.22 over the Indian sleeves
+alone. The two cash-holding styles are **significantly worse** than ERC and are
+beaten by simply holding less of a fully-invested style at the same volatility.
+The block map itself holds up: 98.6th percentile of 500 shuffled maps of the same
+shape, at lower volatility than the median null.
+
+No new style clears the series' bar (t 3.17, Bonferroni over 66), or even 1.645.
+Equal Weight remains the default. Two of the three conclusions the README carried
+from the fund book are contradicted outright; those rows now carry these figures.
+
 ### ✨ Added — three block-allocation styles, confined to the ETF universe
 `Block Risk Parity`, `Block Risk Parity + Vol Target` and `Block Two-Layer` join the
 selector. They allocate across four **exposure blocks** of the ETF book — Indian
