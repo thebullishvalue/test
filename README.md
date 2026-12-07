@@ -12,7 +12,7 @@ and computed in memory on every run — there is no data file to generate or mai
 | `backtest.py` | Backtest engine. Two modes: *Backtest Simulation* (full Pragati system or individual strategies, SIP or lumpsum) and *Lookback Sensitivity Analysis* (A/D-ratio threshold or a target date). |
 | `lookback.py` | Standalone lookback-period optimizer — sweeps training-window lengths and plots performance sensitivity to find a robust region. |
 | `market_data.py` | Live data layer. Fetches daily OHLCV from Yahoo Finance and builds the indicator snapshots the rest of the system consumes. |
-| `symbols.txt` | Default ticker universe (30 Indian ETFs, `.NS` suffix). |
+| `symbols.txt` | Default ticker universe (30 Indian ETFs, `.NS` suffix). Mirrors the holdings in Samhita's `Summary Report.xlsx`, which stores symbols bare; the `.NS` suffix is added here. |
 
 ## Setup
 
