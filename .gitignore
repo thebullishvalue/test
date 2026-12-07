@@ -4,7 +4,9 @@ __pycache__/
 venv/
 .env
 
-# Runtime artifacts
+# Runtime artifacts. `data/` also covers the research bar store and snapshot
+# caches (data/bars, data/cache): large, regenerable, machine-specific.
+# `python -m research.run --sync` rebuilds them.
 data/
 system.log
 *.log
