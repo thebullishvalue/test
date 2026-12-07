@@ -18,6 +18,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from research.blocks import BLOCKS, TwoLayer, block_of, unclassified
 from research.costs import CostModel, build_liquidity, tiered_spread_bps
 from research.metrics import sharpe_standard_error, summarise, information_ratio
 from research.models import BuyAndHold, EqualWeight, InverseVolatility, RandomK
@@ -186,6 +187,90 @@ def main():
           f'{len(me)} vs {len(qe)}')
     check(me[0] == dates[0], 'the first trading day is always a rebalance')
     check(len(set(me)) == len(me), 'no duplicate rebalance dates')
+
+    print("\n=== 12) normalisation is the model's decision, not the engine's ===")
+    # This contract exists because breaking it is silent and self-flattering: with
+    # the engine refusing to renormalise, EqualWeight parked 13% of the book in
+    # cash and its Sharpe went UP, making the benchmark easier to beat.
+    class Partial:
+        name = 'Partial'
+        renormalise = False
+        def target_weights(self, asof):
+            return {s: 0.2 for s in syms[:2]}
+
+    class Full:
+        name = 'Full'
+        renormalise = True
+        def target_weights(self, asof):
+            return {s: 0.2 for s in syms[:2]}
+
+    p_res = run_backtest(Partial(), bars, liq, cfg, FREE)
+    f_res = run_backtest(Full(), bars, liq, cfg, FREE)
+    check(abs(p_res.target_weights.iloc[0].sum() - 0.4) < 1e-9,
+          'renormalise=False keeps the stated gross exposure',
+          f'{p_res.target_weights.iloc[0].sum():.4f}')
+    check(abs(f_res.target_weights.iloc[0].sum() - 1.0) < 1e-9,
+          'renormalise=True scales to fully invested',
+          f'{f_res.target_weights.iloc[0].sum():.4f}')
+    check(getattr(EqualWeight(syms), 'renormalise', True) is True,
+          'EqualWeight renormalises by default (it means "equal across what is listed")')
+    check(p_res.summary.ann_vol < f_res.summary.ann_vol,
+          'holding cash lowers realised volatility',
+          f'{p_res.summary.ann_vol:.2%} vs {f_res.summary.ann_vol:.2%}')
+
+    print("\n=== 13) idle cash earns the short rate, exactly ===")
+    class AllCash:
+        name = 'AllCash'
+        renormalise = False
+        def target_weights(self, asof):
+            return {}
+    c_res = run_backtest(AllCash(), bars, liq,
+                         BacktestConfig(capital=1e6, rf_annual=0.065), FREE)
+    check(abs(c_res.summary.cagr - 0.065) < 5e-4,
+          'an all-cash book compounds at the risk-free rate',
+          f'{c_res.summary.cagr:.4%}')
+    check(abs(c_res.summary.sharpe) < 1e-6,
+          'an all-cash book has Sharpe zero, not a positive one',
+          f'{c_res.summary.sharpe:.8f}')
+
+    print("\n=== 14) the block map covers the real universe ===")
+    import market_data
+    real = list(market_data.load_symbols())
+    check(unclassified(real) == [],
+          'every symbol in symbols.txt belongs to exactly one block',
+          f'unmapped: {unclassified(real)}')
+    flat = [s for ms in BLOCKS.values() for s in ms]
+    check(len(flat) == len(set(flat)), 'no symbol appears in two blocks')
+    check(block_of('GOLDIETF.NS') == 'metals'
+          and block_of('MON100.NS') == 'global_equity',
+          'blocks group by exposure, not by issuer')
+    check(block_of('NOSUCH.NS') is None, 'an unknown symbol maps to no block')
+
+    print("\n=== 15) TwoLayer: breadth, caps, and de-risking ===")
+    tl_blocks = {'a': syms[:2], 'b': syms[2:4], 'c': syms[4:]}
+    tl = TwoLayer(bars, blocks=tl_blocks, vol_lookback=60, min_obs=30,
+                  use_trend=False, use_vol_target=False, max_block=0.50)
+    w = tl.target_weights(bars[syms[0]].index[-1])
+    check(set(w) == set(syms),
+          'with no gate every available name is held -- full breadth, never a subset',
+          f'{len(w)} of {len(syms)}')
+    check(abs(sum(w.values()) - 1.0) < 1e-6,
+          'ungated TwoLayer is fully invested', f'{sum(w.values()):.6f}')
+    for b, members in tl_blocks.items():
+        got = sum(w[s] for s in members if s in w)
+        check(got <= 0.50 + 1e-6, f'block {b} respects the 50% cap', f'{got:.4f}')
+    tgt = TwoLayer(bars, blocks=tl_blocks, min_obs=30, use_trend=False,
+                   use_vol_target=True, target_vol=0.01)
+    wv = tgt.target_weights(bars[syms[0]].index[-1])
+    check(sum(wv.values()) < 0.5,
+          'an unreachably low vol target forces most of the book into cash',
+          f'gross {sum(wv.values()):.4f}')
+    check(getattr(tgt, 'renormalise', True) is False,
+          'TwoLayer declares that it must NOT be renormalised')
+    hi = TwoLayer(bars, blocks=tl_blocks, min_obs=30, use_trend=False,
+                  use_vol_target=True, target_vol=5.0)
+    check(abs(sum(hi.target_weights(bars[syms[0]].index[-1]).values()) - 1.0) < 1e-6,
+          'vol targeting never levers above fully invested')
 
     print()
     if FAILURES:

@@ -76,6 +76,39 @@ def run_bootstrap(symbols: Sequence[str], k: int, bars, liquidity,
     return pd.DataFrame(rows)
 
 
+def shuffled_block_bootstrap(bars, symbols: Sequence[str], blocks: Dict[str, list],
+                             liquidity, config: BacktestConfig, costs: CostModel,
+                             n: int = 500, seed: int = 42, progress=None,
+                             **model_kwargs) -> pd.DataFrame:
+    """
+    The null for a block allocator: keep the block SIZES, randomise membership.
+
+    A random-K null cannot test a block model, because the block structure itself
+    does most of the work. The real objection to a hand-made classification is that
+    it was drawn knowing which assets did well -- so the right null holds the
+    mechanism fixed and destroys only the economic grouping. If the real map beats
+    this distribution, the classification carries information beyond its shape.
+    """
+    from .blocks import TwoLayer
+    rng = np.random.default_rng(seed)
+    names, sizes = list(blocks), [len(v) for v in blocks.values()]
+    universe = {s: b for s, b in bars.items() if s in set(symbols)}
+    rows = []
+    for i in range(n):
+        perm = list(rng.permutation(list(symbols)))
+        shuffled, k = {}, 0
+        for nm, sz in zip(names, sizes):
+            shuffled[nm] = perm[k:k + sz]
+            k += sz
+        r = run_backtest(TwoLayer(universe, blocks=shuffled, **model_kwargs),
+                         bars, liquidity, config, costs)
+        rows.append({'sharpe': r.summary.sharpe, 'cagr': r.summary.cagr,
+                     'max_drawdown': r.summary.max_drawdown})
+        if progress and (i % 50 == 0 or i == n - 1):
+            progress((i + 1) / n, f"block shuffle {i + 1}/{n}")
+    return pd.DataFrame(rows)
+
+
 def evaluate(models: List, bars: Dict[str, pd.DataFrame], symbols: Sequence[str],
              config: BacktestConfig, costs: Optional[CostModel] = None,
              benchmark_symbol: str = '^NSEI', bootstrap_k: Optional[int] = None,

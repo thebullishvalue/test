@@ -56,6 +56,8 @@ def main(argv=None) -> int:
     ap.add_argument('--spread-multiple', type=float, default=1.0)
     ap.add_argument('--sensitivity', action='store_true',
                     help='sweep the assumed spread 0x..4x')
+    ap.add_argument('--block-shuffle', type=int, default=0,
+                    help='draws for the shuffled-block null (0 to skip)')
     args = ap.parse_args(argv)
 
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -68,6 +70,8 @@ def main(argv=None) -> int:
     from research import datastore as ds
     from research.costs import CostModel
     from research.evaluate import evaluate, format_report
+    from research.walkforward import run_backtest
+    from research.blocks import BLOCKS, TwoLayer
     from research.models import InverseVolatility
     from research.walkforward import BacktestConfig
 
@@ -78,7 +82,14 @@ def main(argv=None) -> int:
     bars = ds.load(symbols + [ds.BENCHMARK_SYMBOL])
     print(f"loaded {len(bars)} series from {ds.STORE_DIR}")
 
-    models = [InverseVolatility({s: b for s, b in bars.items() if s in set(symbols)})]
+    universe = {s: b for s, b in bars.items() if s in set(symbols)}
+    models = [
+        InverseVolatility(universe),
+        TwoLayer(universe, use_trend=False, use_vol_target=False, name='BlockRP'),
+        TwoLayer(universe, use_trend=False, use_vol_target=True,
+                 name='BlockRP+VolTgt'),
+        TwoLayer(universe, use_trend=True, use_vol_target=True, name='TwoLayer'),
+    ]
     if args.engine:
         from research.engine_adapter import load_engine, EngineModel
         print(f"building snapshots (history_days={args.history_days})...")
@@ -101,6 +112,27 @@ def main(argv=None) -> int:
         print()
         print("=" * 104)
         print(format_report(out))
+
+    if args.block_shuffle:
+        from research.costs import build_liquidity
+        from research.evaluate import shuffled_block_bootstrap
+        cfg = BacktestConfig(start=args.start, end=args.end, rebalance=args.rebalance)
+        cm = CostModel(spread_multiple=args.spread_multiple)
+        liq = build_liquidity(bars)
+        real = run_backtest(
+            TwoLayer(universe, use_trend=False, use_vol_target=False),
+            bars, liq, cfg, cm)
+        print(f"\nshuffled-block null, {args.block_shuffle} draws "
+              f"(same block sizes, random membership)...")
+        dist = shuffled_block_bootstrap(
+            bars, symbols, BLOCKS, liq, cfg, cm, n=args.block_shuffle,
+            progress=lambda f, t: print(f"\r  {f:5.0%} {t}", end='', flush=True),
+            use_trend=False, use_vol_target=False)
+        pct = float((dist['sharpe'] < real.summary.sharpe).mean()) * 100
+        print(f"\n  shuffled Sharpe: p5 {dist.sharpe.quantile(.05):.2f}  "
+              f"median {dist.sharpe.median():.2f}  p95 {dist.sharpe.quantile(.95):.2f}")
+        print(f"  real classification Sharpe {real.summary.sharpe:.2f} "
+              f"-> {pct:.1f}th percentile")
     return 0
 
 

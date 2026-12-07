@@ -109,10 +109,15 @@ def run_backtest(model: TargetModel, bars: Dict[str, pd.DataFrame],
 
     units: Dict[str, float] = {}
     cash = float(config.capital)
+    # Idle cash earns the short rate. Without this, de-risking is penalised for
+    # something no real book suffers -- uninvested money sits in a liquid fund.
+    cash_daily = (1.0 + config.rf_annual) ** (1.0 / TRADING_DAYS) - 1.0
     equity_hist, turnover_hist, trade_rows, weight_rows = [], [], [], []
 
     for n, d in enumerate(idx):
         px = prices.loc[d]
+        if n > 0:
+            cash *= (1.0 + cash_daily)
 
         def mark() -> float:
             held = sum(u * float(px.get(s, np.nan))
@@ -127,8 +132,20 @@ def run_backtest(model: TargetModel, bars: Dict[str, pd.DataFrame],
             live = {s: max(float(w), 0.0) for s, w in raw.items()
                     if s in prices.columns and bool(tradeable.loc[d].get(s, False))
                     and np.isfinite(px.get(s, np.nan)) and float(px.get(s)) > 0}
+            # Normalisation is the MODEL's decision, not the engine's, because the
+            # engine cannot tell "I want equal weight across whatever is listed"
+            # from "I want 70% invested and 30% in cash". A model that deliberately
+            # de-risks sets `renormalise = False`; everything else is scaled to
+            # fully invested over the tradeable names, which is what EqualWeight and
+            # the rest mean. Getting this wrong is not a rounding error: leaving
+            # EqualWeight un-normalised quietly parked 13% of it in cash and
+            # improved its Sharpe, flattering the benchmark it is meant to be.
             tot = sum(live.values())
-            targets = {s: w / tot for s, w in live.items()} if tot > 0 else {}
+            renormalise = getattr(model, 'renormalise', True)
+            if tot > 1.0 or (renormalise and tot > 0):
+                targets = {s: w / tot for s, w in live.items()}
+            else:
+                targets = dict(live)
             weight_rows.append({'date': d, **targets})
 
             traded_notional = 0.0

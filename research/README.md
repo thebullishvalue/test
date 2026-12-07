@@ -11,6 +11,7 @@ python -m research.run --sync                        # refresh the bar store
 python -m research.run --start 2024-07-01            # benchmarks only
 python -m research.run --engine --bootstrap 2000     # include the curation engine
 python -m research.run --engine --sensitivity        # does it survive worse costs?
+python -m research.run --block-shuffle 500           # is the block map arbitrary?
 python tests/test_research.py                        # validate the instrument
 ```
 
@@ -128,6 +129,102 @@ forecasting at all.** Equal weight's 96th-percentile ranking is not skill — it
 breadth. Which means the system's core design decision, concentrating into 15
 positions, costs ~4pp a year before any selection skill is even in question.
 
+### 7. The two-layer allocator: structure beats selection
+
+Built from the three facts above — hold full breadth, do not try to select, allocate
+across genuinely different blocks. `blocks.py` groups the 30 ETFs by **exposure**,
+not issuer: `india_broad` (4), `india_sector` (22), `metals` (2), `global_equity` (2;
+MON100 and MASPTOP50 are US equity and belong together, not with the Indian sleeves
+they sit beside in the sheet). Risk parity across blocks, each block's exposure
+gated by the *fraction of its members above their own long moving average*, the whole
+book scaled toward a volatility target, and every available name held inside a block
+it is allocated to. Three parameters, no cross-sectional bet, nothing forecast.
+
+Same window, same costs, monthly:
+
+| model | CAGR | vol | Sharpe ±SE | maxDD | turnover | cost/yr | IR vs EW | avg invested |
+|---|---|---|---|---|---|---|---|---|
+| **BlockRP** | **19.8%** | 13.0% | **0.97** ±0.65 | −11.6% | 13.5% | 0.33% | **1.56** | 100% |
+| BlockRP + vol target | 15.7% | 11.5% | 0.78 ±0.65 | −11.0% | 14.5% | 0.39% | 0.83 | 85% |
+| TwoLayer (trend + vol target) | 14.4% | 9.5% | 0.80 ±0.65 | **−7.8%** | 23.1% | 0.64% | 0.43 | 67% |
+| EqualWeight30 | 9.2% | 14.2% | 0.25 ±0.65 | −16.7% | 7.1% | 0.39% | 0.00 | 100% |
+| InverseVol30 (flat) | 8.5% | 13.2% | 0.21 ±0.65 | −15.0% | 9.9% | 0.35% | −0.36 | 100% |
+| NIFTY 50 | 3.0% | 13.3% | −0.18 ±0.65 | −15.8% | 3.2% | 0.03% | −0.75 | 100% |
+
+**Where the return comes from — and it is not sector picking.** Equal-weighted
+member CAGR over the window, by block:
+
+| block | CAGR |
+|---|---|
+| metals | **+29.9%** |
+| global_equity | **+33.1%** |
+| india_sector | +5.3% |
+| india_broad | +3.1% |
+| NIFTY 50 | +3.0% |
+
+Dropping blocks is decisive:
+
+| blocks used | CAGR | Sharpe | maxDD |
+|---|---|---|---|
+| all four | 19.8% | 0.97 | −11.6% |
+| no metals | 14.4% | 0.56 | −16.4% |
+| India only (broad + sector) | **3.8%** | **−0.11** | −20.7% |
+
+**Inside India the block structure is worth nothing** — India-only returns 3.8% and
+a negative Sharpe, the same as everything else India-only. Every bit of the gain is
+the cross-asset allocation. That is the thesis confirmed, and confirmed narrowly:
+the win is diversification, not insight about sectors.
+
+**The classification is not arbitrary.** The obvious objection is that these blocks
+were drawn knowing gold and US equity did well. So the null holds the mechanism
+fixed and destroys only the economic grouping: keep the block *sizes* (4/22/2/2),
+randomise membership, 500 draws. Shuffled Sharpe lands at p5 −0.06, median 0.18,
+p95 0.64. The real map scores 0.97 — the **99.6th percentile**. The grouping carries
+information beyond its shape.
+
+Split-half, as a stability check rather than a proof:
+
+| period | BlockRP | EqualWeight30 | IR | t |
+|---|---|---|---|---|
+| 2024-07 → 2025-09 | 23.1% / 1.33 | 6.8% / 0.09 | 2.12 | 2.4 |
+| 2025-10 → 2026-12 | 15.9% / 0.65 | 10.9% / 0.36 | 0.88 | 0.9 |
+
+Consistent in sign, not in magnitude. The second half is not significant on its own.
+
+### What is and is not established
+
+**Established.** Diversifying across genuinely different blocks at equal risk, with
+full breadth inside each, beat equal-weight-30 by ~10pp of CAGR and NIFTY by ~17pp
+in this window, with a shallower drawdown, at the 99.6th percentile of random
+groupings of the same shape. It forecasts nothing; it is structure.
+
+**Not established — do not read 19.8% as an expectation.** It is a draw from a
+window in which gold ran +29.9% and US equity +33.1% a year while Indian equity did
++3%. Risk parity was *positioned* for that structurally, not because it predicted
+it. A window where India leads would invert the ranking against NIFTY. The defensible
+claim is the structure, not the number.
+
+**Not evaluable here.** The trend gate and the vol target both *cost* return in this
+window (19.8% → 14.4%) while cutting drawdown (−11.6% → −7.8%) and volatility
+(13.0% → 9.5%). They exist to protect against a sustained decline, and this window
+contains none — equal weight's worst drawdown was only −16.7%. Their value cannot
+be measured on 2.4 years of a rising market, in either direction.
+
+### What I would actually invest with
+
+**BlockRP + vol target**, not the full TwoLayer and not bare BlockRP.
+
+Bare BlockRP has the best backtest numbers and runs fully invested through
+everything, which is precisely the exposure this window cannot price. Vol targeting
+is cheap insurance — 14.5% turnover for a 0.39%/yr drag, versus 7.1% and 0.39% for
+equal weight — and it is the one construction choice that has kept working after
+publication.
+
+The trend gate I would leave off for now. It nearly doubles turnover (13.5% → 23.7%)
+and the drag (0.33% → 0.66%) to buy drawdown protection that cannot be validated
+without a bear market, and breadth-based gates are known to whipsaw. It goes in
+after it has been watched through a real decline, not before.
+
 ---
 
 ## Modules
@@ -139,6 +236,7 @@ positions, costs ~4pp a year before any selection skill is even in question.
 | `datastore.py` | Local parquet bar store plus `^NSEI`, with a fetch manifest. |
 | `walkforward.py` | Backtest engine holding **units, not weights**: daily mark-to-market, scheduled rebalancing, no-trade bands, cost on executed trades only. |
 | `models.py` | `EqualWeight`, `InverseVolatility`, `BuyAndHold`, and `RandomK` — the null. |
+| `blocks.py` | The two-layer allocator: risk parity across exposure blocks, breadth-gated, vol-targeted, full breadth within a block. |
 | `engine_adapter.py` | Puts `app.py` behind the model interface, with a per-date cache that turns the engine's O(n²) evaluation into O(n). |
 | `evaluate.py` | Runs the comparisons, the bootstrap, and prints the verdict. |
 | `run.py` | CLI. |
