@@ -70,32 +70,11 @@ if not pragati:
     st.stop()
 
 # --- Global Configurations & Styles ---
-PORTFOLIO_STYLES = {
-    "⚡ Swing Trading": {
-        "description": "Short-term (3-21 day) holds to capture rapid momentum and volatility.",
-        "mixes": {
-            "🐂 Bull Market Mix": {"strategies": ['MomentumMasters', 'VolatilitySurfer', 'MOM1Strategy', 'MOM2Strategy']},
-            "🐻 Bear Market Mix": {"strategies": ['PRStrategy', 'CL1Strategy', 'MOM1Strategy', 'MOM2Strategy']},
-            "📊 Chop/Consolidate Mix": {"strategies": ['PRStrategy', 'CL2Strategy', 'MOM2Strategy', 'VolatilitySurfer']}
-        }
-    },
-    "💰 SIP Investment": {
-        "description": "Systematic long-term (3-12+ months) wealth accumulation.",
-        "mixes": {
-            "🐂 Bull Market Mix": {"strategies": ['CL3Strategy', 'CL2Strategy', 'MOM1Strategy', 'MomentumMasters']},
-            "🐻 Bear Market Mix": {"strategies": ['PRStrategy', 'CL1Strategy', 'CL3Strategy', 'MOM1Strategy']},
-            "📊 Chop/Consolidate Mix": {"strategies": ['PRStrategy', 'CL3Strategy', 'CL2Strategy', 'MOM2Strategy']}
-        }
-    },
-    "🌍 All Weather": {
-        "description": "Balanced, long-term (6-18 months) portfolio for all market regimes.",
-        "mixes": {
-            "🐂 Bull Market Mix": {"strategies": ['CL3Strategy', 'CL2Strategy', 'MOM1Strategy', 'MomentumMasters', 'VolatilitySurfer']},
-            "🐻 Bear Market Mix": {"strategies": ['PRStrategy', 'CL1Strategy', 'CL3Strategy', 'MOM1Strategy', 'MOM2Strategy']},
-            "📊 Chop/Consolidate Mix": {"strategies": ['PRStrategy', 'CL2Strategy', 'CL3Strategy', 'MOM1Strategy', 'MOM2Strategy']}
-        }
-    }
-}
+# Single source of truth lives in pragati.py. This file used to carry its own copy of
+# the mixes, keyed by class name ('PRStrategy') and with different members from the
+# ones pragati.py documents and runs, so the backtest measured a different system
+# from the one in production.
+PORTFOLIO_STYLES = pragati.PORTFOLIO_STYLES
 
 # --- Enhanced UI Theme ---
 # "Glowy Matte" Gold/Yellow Inspired Dashboard CSS from pragati.py
@@ -237,6 +216,10 @@ def run_pragati_system_backtest(start_date, end_date, buy_trigger_col, buy_trigg
     simulation_data = [(d, df) for d, df in all_historical_data if start_date <= d.date() <= end_date]
     daily_values, portfolio_units, total_investment, current_capital, buy_signal_active = [], {}, 0, capital_amount, False
     trade_log = []
+    # SIP mode has no cash account, so proceeds from a sell have to be carried here or
+    # they vanish: portfolio value dropped to 0 while total_investment stood, which
+    # reported a -100% return after any sell trigger.
+    realised_cash = 0.0
 
     buy_dates_mask = [False] * len(simulation_data)
     if _external_trigger_df is not None and buy_trigger_col in _external_trigger_df.columns:
@@ -254,18 +237,22 @@ def run_pragati_system_backtest(start_date, end_date, buy_trigger_col, buy_trigg
             trade_log.append({'Event': 'SELL'})
             prices_today = current_df.set_index('symbol')['price']; sell_value = sum(units * prices_today.get(symbol, 0) for symbol, units in portfolio_units.items())
             if deployment_style == 'Lumpsum': current_capital += sell_value
+            else: realised_cash += sell_value
             portfolio_units, buy_signal_active = {}, False
         is_buy_day = buy_dates_mask[i]; actual_buy_trigger = is_buy_day and not buy_signal_active
         if is_buy_day: buy_signal_active = True
         elif not is_buy_day: buy_signal_active = False
         can_buy = (deployment_style == 'SIP (Systematic Investment)') or (deployment_style == 'Lumpsum' and not portfolio_units)
         if actual_buy_trigger and can_buy:
-            amount_to_deploy = capital_amount if deployment_style == 'SIP (Systematic Investment)' else current_capital
+            amount_to_deploy = (capital_amount + realised_cash) if deployment_style == 'SIP (Systematic Investment)' else current_capital
             if amount_to_deploy > 1000:
                 regime_detection_window = [d for d in all_historical_data if d[0] < current_date]
                 mix_name, _, _, _ = pragati.get_market_mix_suggestion_v3(regime_detection_window)
-                style_info = PORTFOLIO_STYLES[selected_style]["mixes"][mix_name]
-                strategies_to_run = {cls.__name__: cls() for cls in pragati.BaseStrategy.__subclasses__() if cls.__name__ in style_info['strategies']}
+                try:
+                    strategies_to_run = pragati.resolve_mix(selected_style, mix_name)
+                except KeyError:
+                    logger.warning("Unresolvable mix %r; using the chop mix.", mix_name)
+                    strategies_to_run = pragati.resolve_mix(selected_style, "Chop/Consolidate Mix")
                 training_window = regime_detection_window[-lookback_period:]
                 performance = pragati.evaluate_historical_performance(strategies_to_run, training_window)
                 curated_port, _, _ = pragati.curate_final_portfolio(
@@ -279,10 +266,13 @@ def run_pragati_system_backtest(start_date, end_date, buy_trigger_col, buy_trigg
                         portfolio_units = pd.Series(curated_port.units.values, index=curated_port.symbol).to_dict(); current_capital -= amount_invested
                     else: # SIP
                         for _, row in curated_port.iterrows(): portfolio_units[row['symbol']] = portfolio_units.get(row['symbol'], 0) + row['units']
-                        total_investment += amount_invested
+                        # only new money counts as investment; the rest is recycled proceeds
+                        spent_from_cash = min(realised_cash, amount_invested)
+                        realised_cash -= spent_from_cash
+                        total_investment += amount_invested - spent_from_cash
         portfolio_value = 0
         if portfolio_units: prices_today = current_df.set_index('symbol')['price']; portfolio_value = sum(units * prices_today.get(symbol, 0) for symbol, units in portfolio_units.items())
-        if deployment_style == 'SIP (Systematic Investment)': daily_values.append({'date': current_date, 'value': portfolio_value, 'investment': total_investment})
+        if deployment_style == 'SIP (Systematic Investment)': daily_values.append({'date': current_date, 'value': portfolio_value + realised_cash, 'investment': total_investment})
         else: daily_values.append({'date': current_date, 'value': portfolio_value + current_capital, 'investment': capital_amount})
     
     if not daily_values: return None
@@ -302,7 +292,7 @@ def run_individual_strategies_backtest(start_date, end_date, buy_trigger_col, bu
                                        _status_placeholder, _external_trigger_df):
     logger.info(f"STARTING: Individual Strategy Analysis | Mode: {deployment_style}")
     all_historical_data = pragati.load_historical_data()
-    strategies = {cls.__name__: cls() for cls in pragati.BaseStrategy.__subclasses__()}
+    strategies = pragati.build_strategies()
     simulation_data = [(d, df) for d, df in all_historical_data if start_date <= d.date() <= end_date]
     all_results = {}
 
@@ -320,21 +310,28 @@ def run_individual_strategies_backtest(start_date, end_date, buy_trigger_col, bu
         daily_values, portfolio_units, buy_signal_active, trade_log = [], {}, False, []
         if deployment_style == 'SIP (Systematic Investment)':
             total_investment = 0
+            realised_cash = 0.0
             for j, (date, df) in enumerate(simulation_data):
                 _status_placeholder.markdown(f"<div class='status-dashboard'><p class='status-title'>Executing Individual Backtest</p><p class='status-text'>Processing: {name} ({i+1}/{len(strategies)}) | {date.strftime('%Y-%m-%d')}</p></div>", unsafe_allow_html=True)
                 is_buy_day = buy_dates_mask[j]; actual_buy_trigger = is_buy_day and not buy_signal_active
                 if is_buy_day: buy_signal_active = True
                 elif not is_buy_day: buy_signal_active = False
-                if sell_dates_mask[j] and portfolio_units: 
+                if sell_dates_mask[j] and portfolio_units:
                     trade_log.append({'Event': 'SELL'})
+                    prices_today = df.set_index('symbol')['price']
+                    realised_cash += sum(units * prices_today.get(symbol, 0) for symbol, units in portfolio_units.items())
                     portfolio_units, buy_signal_active = {}, False
                 if actual_buy_trigger:
                     trade_log.append({'Event': 'BUY'})
-                    buy_portfolio = strategy.generate_portfolio(df, capital_amount); total_investment += buy_portfolio['value'].sum()
+                    buy_portfolio = strategy.generate_portfolio(df, capital_amount + realised_cash)
+                    amount_invested = buy_portfolio['value'].sum()
+                    spent_from_cash = min(realised_cash, amount_invested)
+                    realised_cash -= spent_from_cash
+                    total_investment += amount_invested - spent_from_cash
                     for _, row in buy_portfolio.iterrows(): portfolio_units[row['symbol']] = portfolio_units.get(row['symbol'], 0) + row['units']
                 current_value = 0
                 if portfolio_units: prices_today = df.set_index('symbol')['price']; current_value = sum(units * prices_today.get(symbol, 0) for symbol, units in portfolio_units.items())
-                daily_values.append({'date': date, 'value': current_value, 'investment': total_investment})
+                daily_values.append({'date': date, 'value': current_value + realised_cash, 'investment': total_investment})
         else: # Lumpsum
             current_capital = capital_amount
             for j, (date, df) in enumerate(simulation_data):
@@ -373,7 +370,6 @@ def run_lookback_sensitivity_analysis(full_historical_data, lookback_range, anal
                                       historical_data_map, latest_prices_df, selected_style, analysis_mode, 
                                       static_strategies_to_test=None):
     results = []; progress_bar = st.progress(0, text="Initializing...")
-    all_strategies = {cls.__name__: cls() for cls in pragati.BaseStrategy.__subclasses__()}
     for i, lookback in enumerate(lookback_range):
         progress_bar.progress((i + 1) / len(lookback_range), text=f"Testing lookback {lookback}...")
         lookback_performances = []
@@ -387,9 +383,10 @@ def run_lookback_sensitivity_analysis(full_historical_data, lookback_range, anal
             if analysis_mode == "A/D Ratio Threshold":
                 regime_detection_window = [d for d in full_historical_data if d[0] <= analysis_date]
                 mix_name, _, _, _ = pragati.get_market_mix_suggestion_v3(regime_detection_window)
-                style_info = PORTFOLIO_STYLES[selected_style]["mixes"].get(mix_name)
-                if not style_info: continue
-                strategies_to_test = {name: all_strategies[name] for name in style_info['strategies']}
+                try:
+                    strategies_to_test = pragati.resolve_mix(selected_style, mix_name)
+                except KeyError:
+                    continue
             
             if strategies_to_test is None: continue
 
@@ -575,7 +572,6 @@ def main():
         st.sidebar.header("🔬 Analysis Configuration")
         sensitivity_analysis_mode = st.sidebar.radio("Select Sensitivity Mode", ["A/D Ratio Threshold", "Target Analysis Date"])
         selected_style = st.sidebar.selectbox("1. Select Investment Style", options=list(PORTFOLIO_STYLES.keys()))
-        all_strategies = {cls.__name__: cls() for cls in pragati.BaseStrategy.__subclasses__()}
 
         analysis_dates = []
         static_strategies_to_test = None
@@ -584,8 +580,7 @@ def main():
             analysis_date_str = st.sidebar.selectbox("Select Analysis Date", available_dates_str, help="The date on which to generate the portfolio.")
             analysis_dates = [analysis_date_str]
             selected_mix = st.sidebar.selectbox("2. Select Market Mix", options=list(PORTFOLIO_STYLES[selected_style]["mixes"].keys()))
-            mix_info = PORTFOLIO_STYLES[selected_style]["mixes"][selected_mix]
-            static_strategies_to_test = {name: all_strategies[name] for name in mix_info['strategies']}
+            static_strategies_to_test = pragati.resolve_mix(selected_style, selected_mix)
         else: # A/D Ratio Threshold
             st.sidebar.markdown("### A/D Ratio Trigger"); ad_file = st.sidebar.file_uploader("Upload A/D Ratio File", type=['xlsx', 'xls']); ad_threshold = st.sidebar.number_input("A/D Ratio Threshold", value=0.7, help="Find dates where A/D Ratio was BELOW this value.")
             if ad_file:

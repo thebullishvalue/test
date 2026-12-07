@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 import warnings
 import os
 import zipfile
-import shutil
 
 # --- Page Configuration ---
 st.set_page_config(
@@ -187,16 +186,18 @@ if process_button:
             reports_dir = os.path.join(base_dir, "historical")
             zip_dir = os.path.join(base_dir, "zip")
 
-            if os.path.exists(base_dir):
-                shutil.rmtree(base_dir)
-            os.makedirs(reports_dir)
-            os.makedirs(zip_dir)
+            # Write snapshots incrementally. This used to shutil.rmtree("data"), which
+            # deleted every previously generated snapshot on each run, so the history the
+            # other apps depend on only ever held the latest date range.
+            os.makedirs(reports_dir, exist_ok=True)
+            os.makedirs(zip_dir, exist_ok=True)
 
             st.info("Generating daily snapshots... this may take a moment.")
             progress_bar = st.progress(0)
             date_range = pd.to_datetime(pd.date_range(start=start_date, end=end_date, freq='D'))
             total_days = len(date_range)
             last_day_df = pd.DataFrame()
+            written_files = []
 
             for i, snapshot_date in enumerate(date_range):
                 if snapshot_date not in all_data.index:
@@ -234,6 +235,7 @@ if process_button:
                     last_day_df = final_df
                     filename = os.path.join(reports_dir, f"{snapshot_date.strftime('%Y-%m-%d')}.csv")
                     final_df.to_csv(filename, index=False, float_format='%.2f')
+                    written_files.append(filename)
                 
                 progress_bar.progress((i + 1) / total_days)
             
@@ -241,9 +243,8 @@ if process_button:
             zip_full_path = os.path.join(zip_dir, zip_file_name_only)
             
             with zipfile.ZipFile(zip_full_path, 'w') as zipf:
-                for root, _, files in os.walk(reports_dir):
-                    for file in files:
-                        zipf.write(os.path.join(root, file), os.path.join(os.path.basename(root), file))
+                for file in sorted(written_files):
+                    zipf.write(file, os.path.join("historical", os.path.basename(file)))
 
             st.success("✅ Snapshots and Zip file generated successfully in the 'data' folder!")
             

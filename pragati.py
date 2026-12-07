@@ -21,6 +21,7 @@ import logging
 from abc import ABC, abstractmethod
 from typing import List, Dict, Tuple
 import io
+import re
 from scipy import stats
 from sklearn.preprocessing import StandardScaler
 
@@ -105,6 +106,39 @@ def fix_csv_export(df: pd.DataFrame) -> bytes:
     df.to_csv(output, index=False, encoding='utf-8-sig')
     return output.getvalue()
 
+def scores_to_weights(scores, floor_frac: float = 0.05) -> np.ndarray:
+    """
+    Turn raw conviction scores into non-negative weights that sum to 1.
+
+    Scores that are already non-negative are used proportionally, exactly as before.
+    Scores that straddle zero (standardised output, or a blend of cross-sectional
+    z-scores) are the problem case: `score / score.sum()` divides by a sum near zero,
+    and where that sum is non-positive the caller's `if total > 0` fallback threw the
+    model away and equal-weighted everything. Those are shifted by the minimum, which
+    preserves the ranking and the gaps between scores. `floor_frac` leaves the weakest
+    name a sliver rather than exactly zero so it can still be ordered.
+    """
+    s = np.asarray(scores, dtype=float)
+    n = s.size
+    if n == 0:
+        return s
+    s = np.where(np.isfinite(s), s, np.nan)
+    if np.all(np.isnan(s)):
+        return np.full(n, 1.0 / n)
+    s = np.where(np.isnan(s), np.nanmin(s), s)
+
+    total = s.sum()
+    if s.min() >= 0 and total > 0:
+        return s / total  # unchanged: proportional weighting for non-negative scores
+
+    spread = s.max() - s.min()
+    if spread <= 0:
+        return np.full(n, 1.0 / n)
+    shifted = (s - s.min()) + floor_frac * spread / n
+    shifted_total = shifted.sum()
+    return shifted / shifted_total if shifted_total > 0 else np.full(n, 1.0 / n)
+
+
 class BaseStrategy(ABC):
     @abstractmethod
     def generate_portfolio(self, df: pd.DataFrame, sip_amount: float = 100000.0) -> pd.DataFrame:
@@ -133,35 +167,90 @@ class BaseStrategy(ABC):
         df_copy = df_copy.replace([np.inf, -np.inf], 0).fillna(0)
         return df_copy
 
+    # Position-size limits enforced by _allocate_portfolio, as fractions of capital.
+    MIN_POSITION_WEIGHT = 0.01
+    MAX_POSITION_WEIGHT = 0.10
+
+    @staticmethod
+    def _enforce_weight_limits(weights, min_w: float, max_w: float) -> np.ndarray:
+        """
+        Normalise `weights` to sum to 1 while keeping every position in [min_w, max_w].
+
+        Clipping and re-normalising fight each other: rescaling a clipped vector back to
+        sum 1 lifts the capped entries straight back above the cap. This iterates to a
+        fixed point instead, pushing the leftover weight only onto positions that still
+        have room, so the bounds actually hold. When the bounds cannot both be met for n
+        positions (n * max_w < 1, or n * min_w > 1) the infeasible side is relaxed to
+        equal weight, the nearest feasible allocation.
+        """
+        w = np.asarray(weights, dtype=float)
+        n = w.size
+        if n == 0:
+            return w
+        w = np.where(np.isfinite(w), w, 0.0)
+        w = np.clip(w, 0.0, None)  # a negative score carries no allocation meaning
+        total = w.sum()
+        w = w / total if total > 0 else np.full(n, 1.0 / n)
+
+        if n * max_w < 1.0:
+            max_w = 1.0 / n
+        if n * min_w > 1.0:
+            min_w = 1.0 / n
+
+        for _ in range(100):
+            clipped = np.clip(w, min_w, max_w)
+            excess = 1.0 - clipped.sum()
+            if abs(excess) < 1e-12:
+                return clipped
+            free = (clipped < max_w - 1e-15) if excess > 0 else (clipped > min_w + 1e-15)
+            if not free.any():
+                break
+            room = (max_w - clipped) if excess > 0 else (clipped - min_w)
+            room_total = room[free].sum()
+            share = room[free] / room_total if room_total > 0 else np.full(int(free.sum()), 1.0 / int(free.sum()))
+            w = clipped.copy()
+            w[free] = clipped[free] + share * excess
+        final = np.clip(w, min_w, max_w)
+        final_total = final.sum()
+        return final / final_total if final_total > 0 else np.full(n, 1.0 / n)
+
     def _allocate_portfolio(self, df: pd.DataFrame, sip_amount: float) -> pd.DataFrame:
         """Standardized portfolio allocation and cash distribution logic."""
-        if 'weightage' not in df.columns or df['weightage'].sum() <= 0:
-            return pd.DataFrame(columns=['symbol', 'price', 'weightage_pct', 'units', 'value'])
+        empty = pd.DataFrame(columns=['symbol', 'price', 'weightage_pct', 'units', 'value'])
+        if df is None or df.empty or 'weightage' not in df.columns:
+            return empty
 
-        # Cap and redistribute weights (10% max, 1% min)
-        for _ in range(10): # Iterate to allow weights to settle
-            df['weightage'] = df['weightage'].clip(lower=0.01, upper=0.10)
-            total_w = df['weightage'].sum()
-            if total_w > 0:
-                df['weightage'] = df['weightage'] / total_w
-            if abs(df['weightage'].sum() - 1.0) < 1e-6:
-                break
-        
+        df = df.copy()
+        df['price'] = pd.to_numeric(df['price'], errors='coerce')
+        df = df[df['price'].notna() & (df['price'] > 0)]
+        if df.empty:
+            return empty
+
+        raw = pd.to_numeric(df['weightage'], errors='coerce').to_numpy(dtype=float)
+        if not np.isfinite(raw).any() or np.nansum(np.clip(raw, 0.0, None)) <= 0:
+            raw = np.full(len(df), 1.0 / len(df))
+        df['weightage'] = self._enforce_weight_limits(
+            raw, self.MIN_POSITION_WEIGHT, self.MAX_POSITION_WEIGHT)
         df['weightage_pct'] = df['weightage'] * 100
         df = df.sort_values('weightage', ascending=False).reset_index(drop=True)
 
-        # Allocate units and handle remaining cash
         df['units'] = np.floor((sip_amount * df['weightage']) / df['price'])
-        allocated_capital = (df['units'] * df['price']).sum()
-        remaining_cash = sip_amount - allocated_capital
+        remaining_cash = sip_amount - (df['units'] * df['price']).sum()
 
-        # Re-allocate remaining cash to top-weighted stocks
-        for idx in df.index:
-            if remaining_cash >= df.at[idx, 'price']:
-                df.at[idx, 'units'] += 1
-                remaining_cash -= df.at[idx, 'price']
-            else:
-                break # Stop if cash can't even buy the next top stock
+        # Deploy the leftover cash, highest weight first. Skip a name that is simply too
+        # expensive for the cash on hand instead of stopping at it, and never let a top-up
+        # push a position past its cap.
+        cap_value = max(self.MAX_POSITION_WEIGHT, 1.0 / len(df)) * sip_amount
+        for _ in range(len(df)):
+            bought = False
+            for idx in df.index:
+                price = df.at[idx, 'price']
+                if price <= remaining_cash and (df.at[idx, 'units'] + 1) * price <= cap_value:
+                    df.at[idx, 'units'] += 1
+                    remaining_cash -= price
+                    bought = True
+            if not bought:
+                break
 
         df['value'] = df['units'] * df['price']
         return df[['symbol', 'price', 'weightage_pct', 'units', 'value']].reset_index(drop=True)
@@ -325,11 +414,7 @@ class PRStrategy(BaseStrategy):
         df['final_mult'] = df['base_mult'] * df['trend_strength'] * df['weekly_oversold_boost']
 
         # Normalize to weights
-        total_mult = df['final_mult'].sum()
-        if total_mult <= 0 or not np.isfinite(total_mult):
-            df['weightage'] = 1.0 / len(df)
-        else:
-            df['weightage'] = df['final_mult'] / total_mult
+        df['weightage'] = scores_to_weights(df['final_mult'].to_numpy())
 
         return self._allocate_portfolio(df, sip_amount)
 
@@ -543,15 +628,17 @@ class CL1Strategy(BaseStrategy):
             def allocate_portfolio(self, df, sip_amount):
                 """Allocate portfolio based on composite scores"""
                 df = df.sort_values('composite_score', ascending=False)
-                total_score = df['composite_score'].sum()
-                if total_score > 0:
-                    df['weightage'] = df['composite_score'] / total_score
-                else:
-                    df['weightage'] = 1 / len(df) if len(df) > 0 else 0
-                
+                # composite_score is a weighted sum of StandardScaler output, so it is
+                # centred on zero and sums to ~1e-15. Dividing by that sum made
+                # 'total_score > 0' false and collapsed every position to 1/n, i.e. the
+                # whole multi-factor model had no effect on allocation. Shift instead.
+                df['weightage'] = scores_to_weights(df['composite_score'].to_numpy())
+
                 # The parent class's _allocate_portfolio handles capping and unit calculation
                 return df
 
+        if df is None or df.empty:
+            return pd.DataFrame()
         try:
             analyzer = QuantitativeETFAnalyzer()
             df_prepared = analyzer.validate_and_prepare_data(df.copy())
@@ -995,6 +1082,8 @@ class CL2Strategy(BaseStrategy):
                         break
                 return portfolio_df
 
+        if df is None or df.empty:
+            return pd.DataFrame()
         try:
             analyzer = QuantitativeETFAnalyzer()
             df_prepared = analyzer.validate_and_prepare_data(df.copy())
@@ -1010,13 +1099,15 @@ class CL2Strategy(BaseStrategy):
             df_prepared = analyzer.calculate_consistency_score(df_prepared)
             df_prepared = analyzer.generate_hybrid_composite_score(df_prepared)
             portfolio_df = analyzer.intelligent_portfolio_construction(df_prepared, concentration_limit=0.10)
-            
-            # Use total score for weighting
-            total_score = portfolio_df['composite_score'].sum()
-            if total_score > 0:
-                 portfolio_df['weightage'] = portfolio_df['composite_score'] / total_score
+
+            # intelligent_portfolio_construction already solved for tiered weights under
+            # the 1%/10% concentration limits and stored them in 'optimized_weight'.
+            # Recomputing weights from composite_score here discarded all of that work,
+            # leaving _apply_concentration_limits as dead code. Use what it produced.
+            if 'optimized_weight' in portfolio_df.columns:
+                portfolio_df['weightage'] = portfolio_df['optimized_weight']
             else:
-                 portfolio_df['weightage'] = 1 / len(portfolio_df) if len(portfolio_df) > 0 else 0
+                portfolio_df['weightage'] = scores_to_weights(portfolio_df['composite_score'].to_numpy())
 
             return self._allocate_portfolio(portfolio_df, sip_amount)
 
@@ -1349,13 +1440,11 @@ class CL3Strategy(BaseStrategy):
             def construct_portfolio(self, df, capital):
                 portfolio = df.sort_values('composite_score', ascending=False).reset_index(drop=True)
                 
-                total_score = portfolio['composite_score'].sum()
-                if total_score > 0:
-                    portfolio['weightage'] = portfolio['composite_score'] / total_score
-                else:
-                    portfolio['weightage'] = 1 / len(portfolio) if len(portfolio) > 0 else 0
+                portfolio['weightage'] = scores_to_weights(portfolio['composite_score'].to_numpy())
                 return portfolio
 
+        if df is None or df.empty:
+            return pd.DataFrame()
         try:
             analyzer = UltimateETFAnalyzer()
             df_prepared = analyzer.prepare_and_validate_data(df.copy())
@@ -1415,12 +1504,8 @@ class MOM1Strategy(BaseStrategy):
         df = self._calculate_composite_momentum(df)
         
         # Convert final scores to weights for the allocation function
-        total_score = df['final_momentum_score'].sum()
-        if total_score > 0:
-            df['weightage'] = df['final_momentum_score'] / total_score
-        else:
-            df['weightage'] = 1 / len(df) if len(df) > 0 else 0
-        
+        df['weightage'] = scores_to_weights(df['final_momentum_score'].to_numpy())
+
         return self._allocate_portfolio(df, sip_amount)
     
     def _detect_market_regime(self, df):
@@ -1560,7 +1645,7 @@ class MOM1Strategy(BaseStrategy):
     def _calculate_composite_momentum(self, df):
         """Combine all momentum factors with regime-aware weighting"""
         
-        regime_weights = df['regime_factor'].iloc[0]
+        regime_weights = df['regime_factor'].iloc[0] if len(df) else 1.0
         
         # Normalize individual scores to 0-1 range for combining
         def normalize_score(series):
@@ -1634,12 +1719,11 @@ class MOM2Strategy(BaseStrategy):
         df = self._calculate_edge_score(df)
         df = self._construct_optimal_portfolio(df)
         
-        total_score = df['final_composite_score'].sum()
-        if total_score > 0:
-            df['weightage'] = df['final_composite_score'] / total_score
-        else:
-            df['weightage'] = 1 / len(df) if len(df) > 0 else 0
-            
+        # final_composite_score mixes cross-sectional z-scores with positive multipliers,
+        # so it can go negative; dividing by its sum would hand those names negative
+        # weights that the allocator then silently floors.
+        df['weightage'] = scores_to_weights(df['final_composite_score'].to_numpy())
+
         return self._allocate_portfolio(df, sip_amount)
     
     def _calculate_statistical_factors(self, df):
@@ -1903,9 +1987,7 @@ class MomentumMasters(BaseStrategy):
         eligible_stocks = df.sort_values('composite_score', ascending=False).copy()
 
         # 5. Normalize scores to create portfolio weights
-        total_score = eligible_stocks['composite_score'].sum()
-        # Fallback to equal weight if total score is somehow zero
-        eligible_stocks['weightage'] = eligible_stocks['composite_score'] / total_score if total_score > 0 else (1 / len(eligible_stocks) if len(eligible_stocks) > 0 else 0)
+        eligible_stocks['weightage'] = scores_to_weights(eligible_stocks['composite_score'].to_numpy())
         
         return self._allocate_portfolio(eligible_stocks, sip_amount)
 
@@ -1971,9 +2053,7 @@ class VolatilitySurfer(BaseStrategy):
         eligible_stocks = df.sort_values('composite_score', ascending=False).copy()
 
         # 7. Normalize scores to create portfolio weights
-        total_score = eligible_stocks['composite_score'].sum()
-        # Fallback to equal weight if total score is somehow zero
-        eligible_stocks['weightage'] = eligible_stocks['composite_score'] / total_score if total_score > 0 else (1 / len(eligible_stocks) if len(eligible_stocks) > 0 else 0)
+        eligible_stocks['weightage'] = scores_to_weights(eligible_stocks['composite_score'].to_numpy())
         
         return self._allocate_portfolio(eligible_stocks, sip_amount)
 
@@ -1991,6 +2071,24 @@ def load_historical_data() -> List[Tuple[datetime, pd.DataFrame]]:
             if not df.empty: data.append((date, df))
         except Exception as e: logging.warning(f"Skipping invalid file {f}: {e}")
     return sorted(data, key=lambda x: x[0])
+
+TIER_SIZE = 10
+
+
+def tier_slices(n: int, tier_size: int = TIER_SIZE) -> List[Tuple[str, int, int]]:
+    """
+    Split n ranked holdings into (tier_name, start, end) blocks.
+
+    Uses ceiling division so the last, partial block is still a tier. Floor division
+    dropped the final n % tier_size holdings outright, and gave a universe of fewer than
+    tier_size holdings no tiers at all, which silently excluded that strategy from the
+    curated portfolio entirely.
+    """
+    if n <= 0 or tier_size <= 0:
+        return []
+    count = -(-n // tier_size)  # ceiling
+    return [(f'tier_{j + 1}', j * tier_size, min((j + 1) * tier_size, n)) for j in range(count)]
+
 
 def compute_portfolio_return(portfolio: pd.DataFrame, next_prices: pd.DataFrame) -> float:
     if portfolio.empty or 'value' not in portfolio.columns or portfolio['value'].sum() == 0: return 0.0
@@ -2031,26 +2129,49 @@ def calculate_advanced_metrics(returns_with_dates: List[Dict]) -> Tuple[Dict, fl
     metrics = {'total_return': total_return, 'annual_return': annual_return, 'volatility': volatility, 'sharpe': sharpe, 'sortino': sortino, 'max_drawdown': max_drawdown, 'calmar': calmar, 'win_rate': win_rate, 'kelly_criterion': kelly}
     return metrics, periods_per_year
 
+# Softmax over raw annualised Sharpe collapses onto a single strategy once the spread
+# exceeds roughly 6, which short training windows produce easily. Bound the inputs so
+# the blend stays a blend. Raise this to allow more concentration.
+SHARPE_SOFTMAX_CLIP = 3.0
+
+
+def _strategy_sharpe(entry: Dict) -> float:
+    """
+    Sharpe for one strategy, read from either performance shape this module produces.
+
+    `_calculate_performance_on_window` puts 'sharpe' at the top level, while
+    `evaluate_historical_performance` only nests it under 'metrics'. Reading one shape
+    silently scored every strategy 0 when fed the other, which flattened the blend to
+    equal weight.
+    """
+    if not isinstance(entry, dict):
+        return 0.0
+    value = entry.get('sharpe') if 'sharpe' in entry else entry.get('metrics', {}).get('sharpe', 0.0)
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if np.isfinite(value) else 0.0
+
+
 def calculate_strategy_weights(performance: Dict) -> Dict[str, float]:
-    strat_names = list(performance['strategy'].keys())
+    strat_perf = (performance or {}).get('strategy', {}) or {}
+    # 'System_Curated' is the blend's own return series, not a candidate for the blend.
+    strat_names = [name for name in strat_perf if name != 'System_Curated']
     if not strat_names:
         return {}
 
-    sharpe_values = np.array([performance['strategy'][name].get('sharpe', 0) + 2 for name in strat_names])
+    sharpe_values = np.clip(
+        np.array([_strategy_sharpe(strat_perf[name]) for name in strat_names], dtype=float),
+        -SHARPE_SOFTMAX_CLIP, SHARPE_SOFTMAX_CLIP)
 
-    if sharpe_values.size == 0:
-        return {name: 1.0 / len(strat_names) for name in strat_names} if strat_names else {}
-
-    # Stabilize the exp calculation to prevent overflow
-    stable_sharpes = sharpe_values - np.max(sharpe_values)
-    exp_sharpes = np.exp(stable_sharpes)
+    exp_sharpes = np.exp(sharpe_values - np.max(sharpe_values))
     total_score = np.sum(exp_sharpes)
-
-    if total_score == 0 or not np.isfinite(total_score):
+    if total_score <= 0 or not np.isfinite(total_score):
         return {name: 1.0 / len(strat_names) for name in strat_names}
 
     weights = exp_sharpes / total_score
-    return {name: weights[i] for i, name in enumerate(strat_names)}
+    return {name: float(weights[i]) for i, name in enumerate(strat_names)}
 
 def _calculate_performance_on_window(window_data: List[Tuple[datetime, pd.DataFrame]], strategies: Dict[str, BaseStrategy], training_capital: float) -> Dict:
     performance = {name: {'returns': []} for name in strategies}
@@ -2063,18 +2184,17 @@ def _calculate_performance_on_window(window_data: List[Tuple[datetime, pd.DataFr
                 portfolio = strategy.generate_portfolio(df, training_capital)
                 if portfolio.empty: continue
                 performance[name]['returns'].append({'return': compute_portfolio_return(portfolio, next_df), 'date': next_date})
-                n, tier_size = len(portfolio), 10
-                num_tiers = n // tier_size
-                if num_tiers == 0: continue
-                for j in range(num_tiers):
-                    tier_name = f'tier_{j+1}'
+                for tier_name, lo, hi in tier_slices(len(portfolio)):
                     if tier_name not in subset_performance[name]: subset_performance[name][tier_name] = []
-                    sub_df = portfolio.iloc[j*tier_size : (j+1)*tier_size]
+                    sub_df = portfolio.iloc[lo:hi]
                     if not sub_df.empty:
                         sub_ret = compute_portfolio_return(sub_df, next_df)
                         subset_performance[name][tier_name].append({'return': sub_ret, 'date': next_date})
             except Exception as e: logging.error(f"Window Calc Error ({name}, {date}): {e}")
-    final_performance = {name: {'metrics': calculate_advanced_metrics(perf['returns'])[0], 'sharpe': calculate_advanced_metrics(perf['returns'])[0]['sharpe']} for name, perf in performance.items()}
+    final_performance = {}
+    for name, perf in performance.items():
+        metrics = calculate_advanced_metrics(perf['returns'])[0]
+        final_performance[name] = {'metrics': metrics, 'sharpe': metrics['sharpe']}
     final_sub_performance = {name: {sub: calculate_advanced_metrics(sub_perf)[0]['sharpe'] for sub, sub_perf in data.items() if sub_perf} for name, data in subset_performance.items()}
     return {'strategy': final_performance, 'subset': final_sub_performance}
 
@@ -2149,7 +2269,12 @@ def evaluate_historical_performance(_strategies: Dict[str, BaseStrategy], histor
 
 
 def curate_final_portfolio(strategies: Dict[str, BaseStrategy], performance: Dict, current_df: pd.DataFrame, sip_amount: float, num_positions: int, min_pos_pct: float, max_pos_pct: float) -> Tuple[pd.DataFrame, Dict, Dict]:
+    # `evaluate_historical_performance` returns {} when it has too little history; treat
+    # that as "no information" and fall back to equal strategy weights rather than raising.
+    performance = performance or {}
     strategy_weights = calculate_strategy_weights(performance)
+    if not strategy_weights and strategies:
+        strategy_weights = {name: 1.0 / len(strategies) for name in strategies}
     subset_weights = {}
     for name in strategies:
         sub_perfs = performance.get('subset', {}).get(name, {})
@@ -2158,8 +2283,12 @@ def curate_final_portfolio(strategies: Dict[str, BaseStrategy], performance: Dic
             subset_weights[name] = {}
             continue
 
-        tier_sharpes = np.array([sub_perfs.get(tier, 1.0 - (int(tier.split('_')[1]) * 0.05)) + 2 for tier in tier_names])
-        
+        tier_sharpes = np.clip(
+            np.array([sub_perfs.get(tier, 1.0 - (int(tier.split('_')[1]) * 0.05)) for tier in tier_names],
+                     dtype=float),
+            -SHARPE_SOFTMAX_CLIP, SHARPE_SOFTMAX_CLIP)
+        tier_sharpes = np.where(np.isfinite(tier_sharpes), tier_sharpes, 0.0)
+
         if tier_sharpes.size == 0:
             subset_weights[name] = {}
             continue
@@ -2179,14 +2308,17 @@ def curate_final_portfolio(strategies: Dict[str, BaseStrategy], performance: Dic
     for name, strategy in strategies.items():
         port = strategy.generate_portfolio(current_df, sip_amount)
         if port.empty: continue
-        n, tier_size = len(port), 10
-        num_tiers = n // tier_size
-        if num_tiers == 0: continue
-        for j in range(num_tiers):
-            tier_name = f'tier_{j+1}'
-            if tier_name not in subset_weights.get(name, {}): continue
-            sub_df = port.iloc[j*tier_size:(j+1)*tier_size]
-            tier_weight = subset_weights[name][tier_name]
+        tiers = tier_slices(len(port))
+        if not tiers: continue
+        # Skipping tiers with no recorded history meant that whenever subset history was
+        # missing - too little data, a short lookback, a universe under one tier - every
+        # tier was skipped, the portfolio came back empty and the system quietly refused
+        # to trade. Treat a missing tier as uninformative and weight the tiers equally.
+        name_tier_weights = subset_weights.get(name) or {}
+        default_tier_weight = 1.0 / len(tiers)
+        for tier_name, lo, hi in tiers:
+            sub_df = port.iloc[lo:hi]
+            tier_weight = name_tier_weights.get(tier_name, default_tier_weight)
             for _, row in sub_df.iterrows():
                 symbol, price, weight_pct = row['symbol'], row['price'], row['weightage_pct']
                 final_weight = (weight_pct / 100) * tier_weight * strategy_weights.get(name, 0)
@@ -2196,10 +2328,16 @@ def curate_final_portfolio(strategies: Dict[str, BaseStrategy], performance: Dic
         return pd.DataFrame(), {}, {} # Return empty objects if no holdings
         
     final_port = pd.DataFrame([{'symbol': s, **d} for s, d in aggregated_holdings.items()]).sort_values('weight', ascending=False).head(num_positions)
-    total_weight = final_port['weight'].sum()
-    final_port['weightage_pct'] = final_port['weight'] * 100 / total_weight
-    final_port['weightage_pct'] = final_port['weightage_pct'].clip(lower=min_pos_pct, upper=max_pos_pct)
-    final_port['weightage_pct'] = (final_port['weightage_pct'] / final_port['weightage_pct'].sum()) * 100
+    final_port = final_port[pd.to_numeric(final_port['price'], errors='coerce').notna()]
+    final_port = final_port[final_port['price'] > 0]
+    if final_port.empty:
+        return pd.DataFrame(), strategy_weights, subset_weights
+
+    # Clipping and then re-normalising to 100% puts the capped names back above the cap,
+    # so the stated min/max were never actually enforced here. Solve for the limits instead.
+    final_port['weightage_pct'] = BaseStrategy._enforce_weight_limits(
+        final_port['weight'].to_numpy(dtype=float),
+        min_pos_pct / 100.0, max_pos_pct / 100.0) * 100
     final_port['units'] = np.floor((sip_amount * final_port['weightage_pct'] / 100) / final_port['price'])
     final_port['value'] = final_port['units'] * final_port['price']
     
@@ -2404,16 +2542,22 @@ class MarketRegimeDetectorV2:
         if metrics['volatility']['regime'] == 'PANIC' and score < -0.5 and metrics['breadth']['quality'] == 'CAPITULATION':
             return 'CRISIS', 0.90
             
-        # --- FIX: Iterate from most bearish to most bullish to prevent incorrect classification ---
+        # Each threshold is the UPPER bound of its band: CRISIS <= -1.0, BEAR (-1.0, -0.5],
+        # WEAK_BEAR (-0.5, -0.1], CHOP (-0.1, 0.1], WEAK_BULL (0.1, 0.5], BULL (0.5, 1.0],
+        # STRONG_BULL above that. Walking the bands downwards instead treated them as lower
+        # bounds, which shifted every label one band bearish: a neutral score of 0.0 came
+        # out as WEAK_BEAR and CRISIS fired at -0.5, so the wrong mix was selected.
         sorted_thresholds = sorted(self.regime_thresholds.items(), key=lambda item: item[1]['score'])
-        
-        for regime, threshold in reversed(sorted_thresholds):
-            if score >= threshold['score']:
+
+        for regime, threshold in sorted_thresholds:
+            if score <= threshold['score']:
                 # Downgrade confidence if breadth is divergent
                 confidence = threshold['confidence'] * 0.75 if metrics['breadth']['quality'] == 'DIVERGENT' else threshold['confidence']
                 return regime, confidence
 
-        return 'CRISIS', 0.85 # Fallback
+        strongest = sorted_thresholds[-1]
+        confidence = strongest[1]['confidence'] * 0.75 if metrics['breadth']['quality'] == 'DIVERGENT' else strongest[1]['confidence']
+        return strongest[0], confidence  # above the top band: most bullish regime
     
     def _map_regime_to_mix(self, regime: str) -> str:
         mapping = {
@@ -2662,80 +2806,124 @@ def create_conviction_heatmap(strategies, current_df):
     fig.update_layout(template='plotly_dark', height=600)
     return fig
 
-# --- Main Application ---
-def main():
-    strategies = {
-        'PR_v1': PRStrategy(), 
-        'CL_v1': CL1Strategy(), 
-        'CL2': CL2Strategy(), 
-        'CL3': CL3Strategy(),
-        'MomentumMasters': MomentumMasters(),
-        'VolatilitySurfer': VolatilitySurfer(),
-        'MOM_v1': MOM1Strategy(),
-        'MOM_v2': MOM2Strategy() 
-    }
+# =====================================================================
+# Shared configuration: the single source of truth for strategy names and
+# portfolio mixes. backtest.py and lookback.py import these rather than
+# redefining them, which is what let the three apps drift apart.
+# =====================================================================
+
+STRATEGY_REGISTRY = {
+    'PR_v1': PRStrategy, 
+    'CL_v1': CL1Strategy, 
+    'CL2': CL2Strategy, 
+    'CL3': CL3Strategy,
+    'MomentumMasters': MomentumMasters,
+    'VolatilitySurfer': VolatilitySurfer,
+    'MOM_v1': MOM1Strategy,
+    'MOM_v2': MOM2Strategy 
+}
+
+PORTFOLIO_STYLES = {
+    "⚡ Swing Trading": {
+        "description": "Short-term (3-21 day) holds to capture rapid momentum and volatility.",
+        "mixes": {
+            "🐂 Bull Market Mix": {
+                "strategies": ['CL2', 'CL3', 'VolatilitySurfer', 'PR_v1'],
+                "rationale": "Counter-intuitive smooth-trend specialists. CL2/CL3 dominate bull swings (14.4-14.6% returns) by avoiding momentum whipsaw in strong trends. VolatilitySurfer provides superior risk management (Calmar 141.93). PR_v1 captures pullbacks within uptrend. MomentumMasters deliberately EXCLUDED - performs worst in bull swings (9.24% vs 14.55% for CL2) due to premature stop-outs."
+            },
+            
+            "🐻 Bear Market Mix": {
+                "strategies": ['VolatilitySurfer', 'MOM_v1', 'MomentumMasters'],
+                "rationale": "Volatility-first defense with measured aggression. VolatilitySurfer dominates bear swings (-1.21% loss vs -4.71% average) through superior drawdown control (-4.61% vs -5.54% average). MOM_v1 provides 38% win rate (best in bears) through adaptive positioning. MomentumMasters limited to 20% - surprisingly resilient in bears (-2.53%) despite failing in bulls."
+            },
+            
+            "📊 Chop/Consolidate Mix": {
+                "strategies": ['VolatilitySurfer', 'MomentumMasters', 'MOM_v1'],
+                "rationale": "Range masters with breakout validation. VolatilitySurfer dominates chop swings (12.53% vs 7.96% for worst) with exceptional Calmar (20.42). MomentumMasters surprisingly effective in chop (11.60%, #2) - volatility enables quick pivots. MOM_v1 stabilizes with consistent middle performance (10.59%). CL strategies completely excluded - fail in choppy conditions (bottom 4 positions consistently)."
+            }
+        }
+    },
     
-    PORTFOLIO_STYLES = {
-        "⚡ Swing Trading": {
-            "description": "Short-term (3-21 day) holds to capture rapid momentum and volatility.",
-            "mixes": {
-                "🐂 Bull Market Mix": {
-                    "strategies": ['CL2', 'CL3', 'VolatilitySurfer', 'PR_v1'],
-                    "rationale": "Counter-intuitive smooth-trend specialists. CL2/CL3 dominate bull swings (14.4-14.6% returns) by avoiding momentum whipsaw in strong trends. VolatilitySurfer provides superior risk management (Calmar 141.93). PR_v1 captures pullbacks within uptrend. MomentumMasters deliberately EXCLUDED - performs worst in bull swings (9.24% vs 14.55% for CL2) due to premature stop-outs."
-                },
-                
-                "🐻 Bear Market Mix": {
-                    "strategies": ['VolatilitySurfer', 'MOM_v1', 'MomentumMasters'],
-                    "rationale": "Volatility-first defense with measured aggression. VolatilitySurfer dominates bear swings (-1.21% loss vs -4.71% average) through superior drawdown control (-4.61% vs -5.54% average). MOM_v1 provides 38% win rate (best in bears) through adaptive positioning. MomentumMasters limited to 20% - surprisingly resilient in bears (-2.53%) despite failing in bulls."
-                },
-                
-                "📊 Chop/Consolidate Mix": {
-                    "strategies": ['VolatilitySurfer', 'MomentumMasters', 'MOM_v1'],
-                    "rationale": "Range masters with breakout validation. VolatilitySurfer dominates chop swings (12.53% vs 7.96% for worst) with exceptional Calmar (20.42). MomentumMasters surprisingly effective in chop (11.60%, #2) - volatility enables quick pivots. MOM_v1 stabilizes with consistent middle performance (10.59%). CL strategies completely excluded - fail in choppy conditions (bottom 4 positions consistently)."
-                }
+    "💰 SIP Investment": {
+        "description": "Systematic long-term (3-12+ months) wealth accumulation. Focus on consistency and drawdown protection.",
+        "mixes": {
+            "🐂 Bull Market Mix": {
+                "strategies": ['CL_v1', 'CL2', 'VolatilitySurfer', 'MOM_v1'],
+                "rationale": "Regime-specific reversion: CL strategies excel. CL_v1/CL2 deliver highest returns in bull SIPs (13.12% vs 11.57% for MomentumMasters) through low-volatility trend capture. VolatilitySurfer provides best risk-adjusted returns (Calmar 13.19) despite lower absolute performance. MOM_v1 stabilizes with adaptive allocation. MomentumMasters deliberately EXCLUDED despite 65% win rate - absolute returns lag (11.57%, dead last)."
+            },
+            
+            "🐻 Bear Market Mix": {
+                "strategies": ['VolatilitySurfer', 'MomentumMasters', 'MOM_v1'],
+                "rationale": "Damage control with VolatilitySurfer anchor. VolatilitySurfer loses least in bear SIPs (-4.12% vs -5.86% average) with shallowest drawdown (-6.07% vs -8.97% average). MomentumMasters at 25% for measured participation (-4.80%, #2 overall). MOM_v1 provides adaptive defense (37% win rate, highest in bears). All CL strategies excluded - catastrophic bear SIP performance (bottom 4 positions, losses -5.54% to -5.86%)."
+            },
+            
+            "📊 Chop/Consolidate Mix": {
+                "strategies": ['VolatilitySurfer', 'MomentumMasters', 'MOM_v1'],
+                "rationale": "Range extraction specialists. VolatilitySurfer dominates chop SIPs (9.95% vs 4.33% for worst) with superior Calmar (12.17). MomentumMasters surprisingly effective (#2, 8.91%) through volatility-enabled range navigation. MOM_v1 provides steady extraction (7.92%, #3). CL strategies systematically fail in chop (4.33-5.39%, bottom 4) - excluded entirely."
             }
-        },
-        
-        "💰 SIP Investment": {
-            "description": "Systematic long-term (3-12+ months) wealth accumulation. Focus on consistency and drawdown protection.",
-            "mixes": {
-                "🐂 Bull Market Mix": {
-                    "strategies": ['CL_v1', 'CL2', 'VolatilitySurfer', 'MOM_v1'],
-                    "rationale": "Regime-specific reversion: CL strategies excel. CL_v1/CL2 deliver highest returns in bull SIPs (13.12% vs 11.57% for MomentumMasters) through low-volatility trend capture. VolatilitySurfer provides best risk-adjusted returns (Calmar 13.19) despite lower absolute performance. MOM_v1 stabilizes with adaptive allocation. MomentumMasters deliberately EXCLUDED despite 65% win rate - absolute returns lag (11.57%, dead last)."
-                },
-                
-                "🐻 Bear Market Mix": {
-                    "strategies": ['VolatilitySurfer', 'MomentumMasters', 'MOM_v1'],
-                    "rationale": "Damage control with VolatilitySurfer anchor. VolatilitySurfer loses least in bear SIPs (-4.12% vs -5.86% average) with shallowest drawdown (-6.07% vs -8.97% average). MomentumMasters at 25% for measured participation (-4.80%, #2 overall). MOM_v1 provides adaptive defense (37% win rate, highest in bears). All CL strategies excluded - catastrophic bear SIP performance (bottom 4 positions, losses -5.54% to -5.86%)."
-                },
-                
-                "📊 Chop/Consolidate Mix": {
-                    "strategies": ['VolatilitySurfer', 'MomentumMasters', 'MOM_v1'],
-                    "rationale": "Range extraction specialists. VolatilitySurfer dominates chop SIPs (9.95% vs 4.33% for worst) with superior Calmar (12.17). MomentumMasters surprisingly effective (#2, 8.91%) through volatility-enabled range navigation. MOM_v1 provides steady extraction (7.92%, #3). CL strategies systematically fail in chop (4.33-5.39%, bottom 4) - excluded entirely."
-                }
-            }
-        },
-        
-        "🌍 All Weather": {
-            "description": "Balanced, long-term (6-18 months) portfolio for all market regimes. Dynamic regime-aware allocation.",
-            "mixes": {
-                "🐂 Bull Market Mix": {
-                    "strategies": ['CL_v1', 'CL2', 'VolatilitySurfer', 'MOM_v1', 'PR_v1'],
-                    "rationale": "Bull-optimized multi-factor ensemble. CL_v1/CL2 (combined 40%) capture smooth bull trends with highest returns (13.12% in SIP, 14.4-14.6% in Swing). VolatilitySurfer (25%) provides risk management with best Calmar ratios across bull regimes (13.19 SIP, 141.93 Swing). MOM_v1 (20%) stabilizes through adaptive factors. PR_v1 (15%) captures tactical pullbacks. MomentumMasters excluded - consistently worst in both bull SIP (11.57%, #8) and bull Swing (9.24%, #8)."
-                },
-                
-                "🐻 Bear Market Mix": {
-                    "strategies": ['VolatilitySurfer', 'MOM_v1', 'MomentumMasters', 'CL_v1'],
-                    "rationale": "Drawdown minimization with VolatilitySurfer leadership. VolatilitySurfer (40%) anchors with best bear performance across SIP (-4.12%, #1) and Swing (-1.21%, #1) while maintaining shallowest drawdowns. MOM_v1 (25%) provides highest bear win rates (37-38%) through adaptive defensive positioning. MomentumMasters (20%) contributes measured participation - surprisingly resilient in bears. CL_v1 (15%) limited to crisis monitoring - most CL strategies fail bears (bottom 4 positions)."
-                },
-                
-                "📊 Chop/Consolidate Mix": {
-                    "strategies": ['VolatilitySurfer', 'MomentumMasters', 'MOM_v1', 'MOM_v2', 'PR_v1'],
-                    "rationale": "Range dominance architecture. VolatilitySurfer (35%) leads with exceptional chop performance (9.95% SIP #1, 12.53% Swing #1) and Calmar ratios (12.17 SIP, 20.42 Swing). MomentumMasters (25%) surprisingly effective in chop (#2 in both SIP 8.91% and Swing 11.60%) - high volatility enables range pivots. MOM_v1 (20%) provides consistent middle ground. MOM_v2 (10%) adds statistical arbitrage. PR_v1 (10%) tactical fades. All CL strategies excluded - systematic chop failure (bottom 4 in both SIP and Swing)."
-                }
+        }
+    },
+    
+    "🌍 All Weather": {
+        "description": "Balanced, long-term (6-18 months) portfolio for all market regimes. Dynamic regime-aware allocation.",
+        "mixes": {
+            "🐂 Bull Market Mix": {
+                "strategies": ['CL_v1', 'CL2', 'VolatilitySurfer', 'MOM_v1', 'PR_v1'],
+                "rationale": "Bull-optimized multi-factor ensemble. CL_v1/CL2 (combined 40%) capture smooth bull trends with highest returns (13.12% in SIP, 14.4-14.6% in Swing). VolatilitySurfer (25%) provides risk management with best Calmar ratios across bull regimes (13.19 SIP, 141.93 Swing). MOM_v1 (20%) stabilizes through adaptive factors. PR_v1 (15%) captures tactical pullbacks. MomentumMasters excluded - consistently worst in both bull SIP (11.57%, #8) and bull Swing (9.24%, #8)."
+            },
+            
+            "🐻 Bear Market Mix": {
+                "strategies": ['VolatilitySurfer', 'MOM_v1', 'MomentumMasters', 'CL_v1'],
+                "rationale": "Drawdown minimization with VolatilitySurfer leadership. VolatilitySurfer (40%) anchors with best bear performance across SIP (-4.12%, #1) and Swing (-1.21%, #1) while maintaining shallowest drawdowns. MOM_v1 (25%) provides highest bear win rates (37-38%) through adaptive defensive positioning. MomentumMasters (20%) contributes measured participation - surprisingly resilient in bears. CL_v1 (15%) limited to crisis monitoring - most CL strategies fail bears (bottom 4 positions)."
+            },
+            
+            "📊 Chop/Consolidate Mix": {
+                "strategies": ['VolatilitySurfer', 'MomentumMasters', 'MOM_v1', 'MOM_v2', 'PR_v1'],
+                "rationale": "Range dominance architecture. VolatilitySurfer (35%) leads with exceptional chop performance (9.95% SIP #1, 12.53% Swing #1) and Calmar ratios (12.17 SIP, 20.42 Swing). MomentumMasters (25%) surprisingly effective in chop (#2 in both SIP 8.91% and Swing 11.60%) - high volatility enables range pivots. MOM_v1 (20%) provides consistent middle ground. MOM_v2 (10%) adds statistical arbitrage. PR_v1 (10%) tactical fades. All CL strategies excluded - systematic chop failure (bottom 4 in both SIP and Swing)."
             }
         }
     }
+}
+
+def build_strategies(names=None) -> Dict[str, BaseStrategy]:
+    """Instantiate strategies by registry name; all of them when `names` is None."""
+    if names is None:
+        names = list(STRATEGY_REGISTRY)
+    missing = [n for n in names if n not in STRATEGY_REGISTRY]
+    if missing:
+        raise KeyError(f"Unknown strategy name(s): {missing}. "
+                       f"Known: {sorted(STRATEGY_REGISTRY)}")
+    return {name: STRATEGY_REGISTRY[name]() for name in names}
+
+
+def _bare_mix_label(label: str) -> str:
+    """'\U0001F42C Bull Market Mix' -> 'bull market mix'. Splitting on the first space instead
+    would turn a label that is already bare into just its last word."""
+    return re.sub(r'^[^\w]+', '', str(label)).strip().lower()
+
+
+def resolve_mix(style: str, mix_name: str) -> Dict[str, BaseStrategy]:
+    """
+    Strategies for a (style, mix) pair, accepting mix labels with or without their emoji.
+
+    `get_market_mix_suggestion_v3` returns labels like '\U0001F42C Bull Market Mix'; callers
+    that stored bare labels used to strip the prefix by hand and silently fall back when
+    the shape changed.
+    """
+    mixes = PORTFOLIO_STYLES[style]["mixes"]
+    if mix_name in mixes:
+        return build_strategies(mixes[mix_name]['strategies'])
+    wanted = _bare_mix_label(mix_name)
+    for label, info in mixes.items():
+        if _bare_mix_label(label) == wanted:
+            return build_strategies(info['strategies'])
+    raise KeyError(f"Unknown mix {mix_name!r} for style {style!r}. Known: {list(mixes)}")
+
+
+# --- Main Application ---
+def main():
+    strategies = build_strategies()
+
 
     all_historical_data = load_historical_data()
 

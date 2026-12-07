@@ -5,6 +5,7 @@ from datetime import datetime
 import plotly.graph_objects as go
 from typing import List, Tuple, Dict
 import importlib.util
+import logging
 import sys
 import os
 
@@ -67,9 +68,7 @@ def run_lookback_sensitivity_analysis(
     historical_data_map: Dict[str, pd.DataFrame],
     latest_prices_df: pd.DataFrame,
     analysis_mode: str,
-    # Parameters for dynamic mix selection
-    portfolio_styles: Dict,
-    all_strategies: Dict,
+    # Parameter for dynamic mix selection
     selected_style: str,
     # Static mix for 'Target Analysis Date' mode or fallback
     static_strategies_to_test: Dict[str, any] = None
@@ -108,14 +107,16 @@ def run_lookback_sensitivity_analysis(
             if analysis_mode == "A/D Ratio Threshold":
                 regime_detection_window = [d for d in full_historical_data if d[0] <= analysis_date]
                 if regime_detection_window:
-                    _, mix_name, _, _ = pragati.get_market_mix_suggestion_v3(regime_detection_window)
-                    cleaned_mix_name = mix_name.split(' ', 1)[1] 
-                    mix_info = portfolio_styles[selected_style]["mixes"].get(cleaned_mix_name)
-                    
-                    if mix_info:
-                        strategies_to_test = {name: all_strategies[name] for name in mix_info['strategies']}
-                    else:
-                        strategies_to_test = static_strategies_to_test # Fallback to default
+                    # get_market_mix_suggestion_v3 returns (mix_name, explanation, ...).
+                    # Reading element [1] took the explanation text, so the mix lookup
+                    # never matched and this mode silently used the fallback mix on every
+                    # date instead of the detected regime's mix.
+                    mix_name, _, _, _ = pragati.get_market_mix_suggestion_v3(regime_detection_window)
+                    try:
+                        strategies_to_test = pragati.resolve_mix(selected_style, mix_name)
+                    except KeyError:
+                        logging.warning("Unresolvable mix %r; using the fallback mix.", mix_name)
+                        strategies_to_test = static_strategies_to_test
                 else:
                     strategies_to_test = static_strategies_to_test # Fallback to default
 
@@ -241,35 +242,10 @@ def main():
     if not pragati:
         st.stop()
     
-    PORTFOLIO_STYLES = {
-        "⚡ Swing Trading": {
-            "description": "Short-term (3-21 day) holds to capture rapid momentum and volatility.",
-            "mixes": { "Bull Market Mix": { "strategies": ['MomentumMasters', 'VolatilitySurfer', 'MOM_v1', 'MOM_v2']},
-                       "Bear Market Mix": { "strategies": ['PR_v1', 'CL_v1', 'MOM_v1', 'MOM_v2']},
-                       "Chop/Consolidate Mix": { "strategies": ['PR_v1', 'CL2', 'MOM_v2', 'VolatilitySurfer']}
-            }
-        },
-        "💰 SIP Investment": {
-            "description": "Systematic long-term (3-12+ months) wealth accumulation.",
-            "mixes": { "Bull Market Mix": { "strategies": ['CL3', 'CL2', 'MOM_v1', 'MomentumMasters']},
-                       "Bear Market Mix": { "strategies": ['PR_v1', 'CL_v1', 'CL3', 'MOM_v1']},
-                       "Chop/Consolidate Mix": { "strategies": ['PR_v1', 'CL3', 'CL2', 'MOM_v2']}
-            }
-        },
-        "🌍 All Weather": {
-            "description": "Balanced, long-term (6-18 months) portfolio for all market regimes.",
-            "mixes": { "Bull Market Mix": { "strategies": ['CL3', 'CL2', 'MOM_v1', 'MomentumMasters', 'VolatilitySurfer']},
-                       "Bear Market Mix": { "strategies": ['PR_v1', 'CL_v1', 'CL3', 'MOM_v1', 'MOM_v2']},
-                       "Chop/Consolidate Mix": { "strategies": ['PR_v1', 'CL2', 'CL3', 'MOM_v1', 'MOM_v2']}
-            }
-        }
-    }
-
-    ALL_STRATEGIES = {
-        'PR_v1': pragati.PRStrategy(), 'CL_v1': pragati.CL1Strategy(), 'CL2': pragati.CL2Strategy(), 'CL3': pragati.CL3Strategy(),
-        'MomentumMasters': pragati.MomentumMasters(), 'VolatilitySurfer': pragati.VolatilitySurfer(),
-        'MOM_v1': pragati.MOM1Strategy(), 'MOM_v2': pragati.MOM2Strategy()
-    }
+    # Single source of truth lives in pragati.py; this file used to carry its own
+    # copy of the mixes with different strategy keys ('PR_v1' vs 'PRStrategy') and
+    # different members, so it was never analysing the mixes the system actually runs.
+    PORTFOLIO_STYLES = pragati.PORTFOLIO_STYLES
 
     all_historical_data = pragati.load_historical_data()
     if not all_historical_data:
@@ -292,8 +268,7 @@ def main():
         analysis_date_str = st.sidebar.selectbox("Select Analysis Date", available_dates, help="The date on which to generate the portfolio.")
         analysis_dates = [analysis_date_str]
         selected_mix = st.sidebar.selectbox("2. Select Market Mix", options=list(PORTFOLIO_STYLES[selected_style]["mixes"].keys()))
-        mix_info = PORTFOLIO_STYLES[selected_style]["mixes"][selected_mix]
-        static_strategies_to_test = {name: ALL_STRATEGIES[name] for name in mix_info['strategies']}
+        static_strategies_to_test = pragati.resolve_mix(selected_style, selected_mix)
 
     else: # A/D Ratio Threshold Mode
         st.sidebar.selectbox("2. Select Market Mix", 
@@ -301,9 +276,8 @@ def main():
                              index=0, 
                              disabled=True, 
                              help="In this mode, the market mix is detected automatically for each analysis date.")
-        # --- FIX: Set a safe fallback strategy mix for A/D Ratio mode ---
-        fallback_mix_info = PORTFOLIO_STYLES[selected_style]["mixes"]["Chop/Consolidate Mix"]
-        static_strategies_to_test = {name: ALL_STRATEGIES[name] for name in fallback_mix_info['strategies']}
+        # Fallback mix for dates where the regime cannot be resolved.
+        static_strategies_to_test = pragati.resolve_mix(selected_style, "Chop/Consolidate Mix")
 
         ad_file = st.sidebar.file_uploader("Upload A/D Ratio Excel File", type=['xlsx', 'xls'])
         ad_threshold = st.sidebar.number_input("A/D Ratio Threshold", min_value=0.0, max_value=5.0, value=0.7, step=0.1, help="Find dates where A/D Ratio was BELOW this value.")
@@ -375,8 +349,6 @@ def main():
                     historical_data_map=historical_data_map,
                     latest_prices_df=latest_prices_df,
                     analysis_mode=analysis_mode,
-                    portfolio_styles=PORTFOLIO_STYLES,
-                    all_strategies=ALL_STRATEGIES,
                     selected_style=selected_style,
                     static_strategies_to_test=static_strategies_to_test
                 )

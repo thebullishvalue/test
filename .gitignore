@@ -10,3 +10,6 @@ system.log
 *.log
 .streamlit/secrets.toml
 .DS_Store
+
+# test scratch
+tests/__pycache__/
