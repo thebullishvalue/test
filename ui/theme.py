@@ -1,0 +1,1018 @@
+"""
+PRAGYAM — Shared CSS, chart theming, and colour constants for the UI layer.
+प्रज्ञम् (Pragyam) — "Discernment / Wisdom"
+
+UI — Institutional research terminal design language.
+
+Aesthetic: "Graphite" — near-achromatic ground, semantic colour only
+--------------------------------------------------------------------
+- Display/UI:  Inter (prose, headings, labels)
+- Body/Data:   JetBrains Mono (tabular numerals — every figure in the app)
+- Ground:      Graphite (#0A0C10 -> #1C212A), deliberately neutral. The
+               predecessor ramp was Obsidian with an amber-gold accent, which
+               tinted every panel warm and forced the semantic hues to
+               compete with the brand for the same attention.
+- Semantic:    Cobalt #4C7DF0 (interactive), Green #2CA36B (carries less
+               variance than capital), Red #DD5A5A (carries more), Amber
+               #D79A3C (caution ONLY), Steel #4E9FC4 (info). Muted, not the
+               stock Tailwind-500 ramp; each clears WCAG AA on every surface
+               it is used on.
+- Surfaces:    Flat, told apart by a hairline border and one step of tone.
+               No blur, no stacked shadows — a shadow is spent on overlays.
+- Themes:      Slate (dark, canonical) and Paper (light, for reading and
+               print). The light theme is a token swap, not a second
+               stylesheet — see LIGHT_TOKENS below.
+
+Ported from TATTVA, the sibling terminal, so the two apps share one grammar.
+
+Author: @thebullishvalue
+"""
+
+from __future__ import annotations
+
+import re
+import html
+from pathlib import Path
+
+import streamlit as st
+
+VERSION = "v13.1.1"
+PRODUCT_NAME = "Pragyam"
+COMPANY = "@thebullishvalue"
+
+# ── Chart palette (dark ground) ─────────────────────────────────────────────
+# The single source for every colour a chart draws with. Tabs must reach it
+# through `chart_color()` / `chart_rgba()` rather than importing a COLOR_*
+# constant, because those are bound at import time and cannot follow a theme
+# switch — see the note on _palette() below.
+_PALETTE_RGB: dict[str, tuple[int, int, int]] = {
+    "emerald": (44, 163, 107),   # #2CA36B - risk under capital share / positive
+    "rose":    (221, 90, 90),    # #DD5A5A - risk over capital share / negative
+    "accent":  (76, 125, 240),   # #4C7DF0 - primary / interactive (brand, nav, CTA)
+    "cyan":    (78, 159, 196),   # #4E9FC4 - info (informational tone only)
+    "amber":   (215, 154, 60),   # #D79A3C - caution / warning ONLY, never brand
+    "violet":  (155, 143, 212),  # #9B8FD4 - secondary / attribution
+    "slate":   (126, 135, 151),  # #7E8797 - neutral / muted
+}
+
+
+def _palette_hex(name: str) -> str:
+    r, g, b = _PALETTE_RGB[name]
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def rgba(name: str, alpha) -> str:
+    """Semantic chart colour -> ``rgba()`` string.
+
+    The ONE way inline Plotly fills/markers should reference the palette (never
+    a raw numeric triple), so the chart palette stays single-sourced.
+    """
+    r, g, b = _PALETTE_RGB[name]
+    return f"rgba({r},{g},{b},{alpha})"
+
+
+COLOR_GREEN = _palette_hex("emerald")
+COLOR_RED = _palette_hex("rose")
+COLOR_GOLD = _palette_hex("amber")
+COLOR_CYAN = _palette_hex("cyan")
+COLOR_AMBER = _palette_hex("amber")
+COLOR_ACCENT = _palette_hex("accent")
+COLOR_PURPLE = _palette_hex("violet")
+COLOR_MUTED = rgba("slate", 0.4)
+
+# Path to external CSS file
+CSS_PATH = Path(__file__).parent / "theme.css"
+
+# ── Light theme — token overrides only ──────────────────────────────────────
+# theme.css defines the canonical dark :root token block; every component
+# rule in it reads var(--token) with nothing hardcoded outside that block.
+# Light mode is therefore just a second, smaller :root that redefines the
+# same custom properties — injected AFTER the base stylesheet so it wins on
+# source order, no runtime DOM attribute toggling required. Hues are
+# deepened versions of the dark palette (not the same RGB) so text clears
+# WCAG AA on a near-white surface.
+LIGHT_TOKENS = """
+:root {
+    /* Counterpart to the dark block's declaration — see the note there. This
+       is what keeps Paper light on a device whose system theme is dark; the
+       two together mean the OS preference is never consulted in either
+       direction. */
+    color-scheme: light;
+
+    /* Paper — the reporting/print theme. Not "dark inverted": a near-white
+       ground reflects far more light than a graphite one, so the semantic
+       hues are DEEPENED rather than reused (a #2CA36B that clears 5.9:1 on
+       graphite manages 2.6:1 on white and would be illegible). Every value
+       below clears WCAG AA on both --surface-1 and --surface-2. */
+    --bg:            #F4F6F8;
+    --surface-1:     #FFFFFF;
+    --surface-2:     #EEF1F5;
+    --surface-3:     #E2E7EE;
+
+    --ink:           #141920;   /* 17.7:1 on white */
+    --ink-secondary: #3D4756;   /*  9.4:1 */
+    --ink-tertiary:  #5E6979;   /*  5.6:1 */
+    --ink-quaternary:#6B7482;   /*  4.6:1 */
+    --spike: rgba(90, 100, 114, 0.45);
+
+    --accent:        #2B5FD9;   /* 5.6:1 */
+    --long:          #0F7A54;   /* 5.3:1 */
+    --short:         #C0392F;   /* 5.4:1 */
+    --caution:       #96660F;   /* 5.0:1 */
+    --system:        #15708C;   /* 5.6:1 */
+    --neutral:       #5A6472;   /* 6.0:1 */
+
+    --accent-fill:   rgba(43, 95, 217, 0.07);
+    --long-fill:     rgba(15, 122, 84, 0.08);
+    --short-fill:    rgba(192, 57, 47, 0.07);
+    --caution-fill:  rgba(150, 102, 15, 0.08);
+    --system-fill:   rgba(21, 112, 140, 0.07);
+    --accent-edge:   rgba(43, 95, 217, 0.32);
+    --long-edge:     rgba(15, 122, 84, 0.32);
+    --short-edge:    rgba(192, 57, 47, 0.30);
+    --caution-edge:  rgba(150, 102, 15, 0.30);
+    --system-edge:   rgba(21, 112, 140, 0.28);
+
+    --line:          rgba(15, 23, 42, 0.10);
+    --line-strong:   rgba(15, 23, 42, 0.18);
+    --line-faint:    rgba(15, 23, 42, 0.05);
+
+    --violet:        #6A4BC0;   /* 6.2:1 */
+    --violet-fill:   rgba(106, 75, 192, 0.07);
+    --violet-edge:   rgba(106, 75, 192, 0.30);
+
+    --shadow-sm:     0 1px 2px rgba(15, 23, 42, 0.06);
+    --shadow-pop:    0 10px 24px rgba(15, 23, 42, 0.12);
+}
+
+/* ── What can NOT be a token swap ────────────────────────────────────────
+   Everything else Streamlit paints natively — nav links, button faces, input
+   text and placeholders, the portalled menus and tooltips — is claimed in
+   theme.css §16, in TOKENS, so one block serves both appearances. Those rules
+   used to live here, which quietly made `.streamlit/config.toml` load-bearing:
+   they were only needed because Streamlit's dark base happened to be right for
+   Slate, so the day that base changed to match a Paper default, Slate lost all
+   thirty-five of them at once. A rule that belongs to both themes belongs in
+   the file both themes load.
+
+   These two remain because they are genuinely light-only, not a swap:
+   on paper the primary button's hover needs a DARKER accent (the dark theme's
+   is lighter), and the rail reads better as the tinted surface with the
+   content area white — the reverse of the dark theme's arrangement. */
+[data-testid="stBaseButton-primary"]:hover { background: #244EB4 !important; border-color: #244EB4 !important; }
+[data-testid="stSidebar"] { background: var(--surface-2); }
+
+/* ── Elevation inverts on paper ──────────────────────────────────────────
+   theme.css builds elevation by stepping UP the surface ramp: on graphite a
+   raised thing is lighter, so a menu sits on --surface-2 and a button hover
+   on --surface-3. On paper the ramp runs the other way — --surface-1 IS the
+   white and every step above it is a deeper grey — so the same "raised"
+   reading needs the ramp stepped DOWN. This is the second thing a token swap
+   cannot express: what changes is the DIRECTION, not the value, and no single
+   token name means "one step toward the light" in both. */
+[data-baseweb="popover"] > div,
+[data-baseweb="popover"] ul,
+[data-baseweb="popover"] [data-baseweb="menu"] { background: var(--surface-1) !important; }
+/* `:not(...)` on both, because `^=` is a PREFIX match — without it these two
+   also claim stBaseButton-primary, and being appended after theme.css they
+   beat its accent fill at equal specificity. That is what painted Run Analysis
+   white-on-white in Paper. */
+[data-testid^="stBaseButton"]:not([data-testid="stBaseButton-primary"]) { background: var(--surface-1) !important; }
+[data-testid^="stBaseButton"]:not([data-testid="stBaseButton-primary"]):hover { background: var(--surface-2) !important; }
+/* Fields read as wells in both, but by opposite means: darker than the panel
+   on graphite (--bg), and white against a rail tinted --surface-2 on paper. */
+.stSelectbox [data-baseweb="select"] > div,
+.stTextInput input, .stTextArea textarea,
+[data-testid="stNumberInputContainer"],
+.stDateInput [data-baseweb="input"] { background: var(--surface-1) !important; }
+"""
+
+# Chart-theming constants below are read by Plotly, which cannot see CSS
+# custom properties — each theme needs its own literal hex set. Keyed the
+# same way `inject_css(theme=...)` is, so a single `theme` argument threaded
+# through `chart_layout`/`style_axes` flips chrome and charts together.
+_CHART_THEME = {
+    "dark": dict(
+        font_color="#8B95A6",          # --ink-tertiary
+        hover_bg="rgba(21, 25, 32, 0.96)",   # --surface-2
+        hover_border="rgba(255,255,255,0.13)",
+        hover_text="#E6EAF1",
+        grid="rgba(255,255,255,0.05)",
+        grid_zero="rgba(255,255,255,0.11)",
+        axis_line="rgba(255,255,255,0.09)",
+        tick="#737D8E",
+        spike="rgba(139,149,166,0.45)",
+    ),
+    "light": dict(
+        font_color="#5E6979",
+        hover_bg="rgba(255,255,255,0.97)",
+        hover_border="rgba(15,23,42,0.18)",
+        hover_text="#141920",
+        grid="rgba(15,23,42,0.07)",
+        grid_zero="rgba(15,23,42,0.16)",
+        axis_line="rgba(15,23,42,0.12)",
+        tick="#5E6979",
+        spike="rgba(90,100,114,0.45)",
+    ),
+}
+
+
+def _active_theme() -> str:
+    """The active theme name — the product default unless a session says otherwise.
+
+    app.py writes ``st.session_state["theme"]`` on every run before anything is
+    styled, so the fallback is reached only by callers with no session at all
+    (the headless render tests, a REPL). It still has to agree with
+    ``APPEARANCES[0]`` in app.py: a fallback that disagrees with the product
+    default is a second default, and the first thing it would do is hand a
+    chart the wrong palette.
+    """
+    return str(st.session_state.get("theme", "light"))
+
+
+def _chart_theme() -> dict:
+    return _CHART_THEME.get(_active_theme(), _CHART_THEME["dark"])
+
+
+# ── Theme-aware CHART palette ───────────────────────────────────────────────
+# `_PALETTE_RGB` above is a single palette tuned for the dark ground, and the
+# tab files imported its COLOR_* constants BY VALUE at module load. That is
+# why Paper mode only half-worked: the chrome flipped to a white ground while
+# every line, bar and marker kept the colour it had been given for graphite —
+# a #2CA36B green that clears 5.9:1 on #0F1217 manages 2.6:1 on white, so
+# roughly half the ink on a chart faded out while the other half (the axis and
+# grid, which DO read the theme) went dark. "Some elements show up, some do
+# not" is exactly what a half-themed palette looks like.
+#
+# The light values below are the SAME hexes LIGHT_TOKENS gives the chrome, so a
+# green line equals the green value beside it in either theme, and each clears
+# WCAG AA on its own ground.
+_PALETTE_LIGHT: dict[str, tuple[int, int, int]] = {
+    "emerald": (15, 122, 84),    # #0F7A54  5.3:1 on white
+    "rose":    (192, 57, 47),    # #C0392F  5.4:1
+    "accent":  (43, 95, 217),    # #2B5FD9  5.6:1
+    "cyan":    (21, 112, 140),   # #15708C  5.6:1
+    "amber":   (150, 102, 15),   # #96660F  5.0:1
+    "violet":  (106, 75, 192),   # #6A4BC0  6.2:1
+    "slate":   (90, 100, 114),   # #5A6472  6.0:1
+}
+
+
+def _palette() -> dict:
+    return _PALETTE_LIGHT if _active_theme() == "light" else _PALETTE_RGB
+
+
+def chart_color(name: str) -> str:
+    """A semantic chart colour for the ACTIVE theme, as ``#RRGGBB``.
+
+    The one way a tab names a colour. Use it in place of the ``COLOR_*``
+    constants, which are bound at import time and therefore cannot flip.
+    """
+    r, g, b = _palette()[name]
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def chart_rgba(name: str, alpha) -> str:
+    """A semantic chart colour for the active theme, as ``rgba(...)``.
+
+    Signature-compatible with the module-level ``rgba`` so call sites only change
+    which module they import from.
+    """
+    r, g, b = _palette()[name]
+    return f"rgba({r},{g},{b},{alpha})"
+
+
+def panel_bg() -> str:
+    """The panel surface a chart is drawn on, as a solid hex.
+
+    For marker outlines, whose job is to separate overlapping points by
+    painting a sliver of the BACKGROUND between them. One tab hardcoded
+    ``rgba(10,14,23,0.8)`` for this — the previous theme's background, which
+    on Paper draws a near-black halo around every marker on a white panel.
+    """
+    return "#FFFFFF" if _active_theme() == "light" else "#0F1217"
+
+
+def diverging_scale(low: str = "emerald", high: str = "rose") -> list:
+    """The app's one diverging colourscale, resolved for the ACTIVE theme.
+
+    Every heatmap in the app reads this rather than composing its own ramp, and
+    the two rules it encodes are the whole reason it exists.
+
+    THE MIDPOINT IS THE PANEL, not a colour. A cell at zero is a cell with
+    nothing to say, and the honest way to draw nothing is to let the panel show
+    through — so zero disappears and only the cells carrying a claim have ink.
+    The correlation matrix had a hardcoded ``rgba(20,20,24,0.85)`` midpoint:
+    near-black in BOTH appearances, so on Paper a matrix of mild correlations
+    rendered as a dark slab in the middle of a white page, and the one value
+    that means "no relationship" was the most visually assertive thing on it.
+
+    NO ALPHA IN THE RAMP. The risk heatmap used ``slate_dim`` (45% grey) as its
+    midpoint, which Plotly composites over the plot ground — the ramp then
+    changes character with the surface behind it instead of being one scale.
+    Both stops are opaque semantic colours; the panel supplies the middle.
+    """
+    return [[0.0, chart_color(low)], [0.5, panel_bg()], [1.0, chart_color(high)]]
+
+
+def grid_rgba(alpha: float = 1.0) -> str:
+    """A hairline colour that works on BOTH grounds.
+
+    Tab code drew in-plot rules with literal ``rgba(255,255,255,0.06)`` — white
+    on white in Paper mode, i.e. invisible. This returns white-alpha on the
+    dark ground and slate-alpha on the light one, scaled by ``alpha`` against
+    the theme's own base grid opacity.
+    """
+    if _active_theme() == "light":
+        return f"rgba(15,23,42,{min(0.9, alpha * 1.6):.3f})"
+    return f"rgba(255,255,255,{alpha:.3f})"
+
+
+# ── Shared Plotly layout config ─────────────────────────────────────────────
+# Eliminates massive duplication across all tab files. chart_layout() and
+# style_axes() read the theme-aware _chart_theme(), so every chart in the app
+# flips with the appearance toggle without the six tab files needing to change
+# a single call site.
+
+# (PLOTLY_FONT and PLOTLY_HOVERLABEL lived here as "dark-theme defaults for
+# any external/legacy caller". Nothing in the app, the tabs or the research
+# suite imported either, and both still carried the PREVIOUS palette's
+# literals — #94A3B8 ink on a rgba(4,7,13) navy — so the only thing they could
+# have done, had a caller appeared, is reintroduce the old theme. The
+# theme-aware _chart_theme() is the single source; these are removed.)
+
+#: Legend. Two things were wrong with it.
+#: (1) Anchored at y=1.02, top-right — exactly where Plotly puts the modebar,
+#:     so the toolbar sat on top of the series names on every hover.
+#: (2) Its font dict named a size and family but NO colour, which makes Plotly
+#:     fall back to its own default ink rather than inheriting the layout font
+#:     — invisible on Paper. The colour is now supplied per theme in
+#:     chart_layout(), which is the only place that knows which theme is on.
+#: It now sits BELOW the plot, right-aligned: clear of the toolbar, clear of
+#: the y-axis, and reading as a caption to the chart rather than a header.
+PLOTLY_LEGEND = dict(
+    orientation="h",
+    yanchor="top",
+    y=-0.16,
+    xanchor="right",
+    x=1,
+    font=dict(size=10, family="JetBrains Mono, monospace"),
+    bgcolor="rgba(0,0,0,0)",
+    itemsizing="constant",
+)
+#: Plot margins. `t` is set per-figure by ``chart_layout`` — a legend anchored
+#: at y=1.02 needs room ABOVE the plot area to sit in, and the single fixed
+#: t=20 this used to be clipped every legended chart in the app while wasting
+#: the same 20px on every chart without one.
+PLOTLY_MARGIN = dict(t=28, l=60, r=24, b=38)
+
+# ── The one Plotly config, passed to EVERY st.plotly_chart in the app ────────
+# This existed as PLOTLY_MODEBAR and was never wired to a single call site, so
+# all twenty charts rendered Plotly's stock toolbar — including the Plotly
+# logo, a link out to plotly.com, and buttons for lasso/box-select that do
+# nothing in a read-only research view. It was the one element in the app that
+# visibly belonged to another product.
+#
+# What survives is what a research reader actually uses: zoom, pan, reset, and
+# a PNG export named after the chart. Everything else is removed, the logo with
+# it. `displayModeBar="hover"` keeps the toolbar out of the composition until
+# the pointer is inside the panel.
+PLOTLY_CONFIG = dict(
+    displaylogo=False,
+    displayModeBar="hover",
+    modeBarButtonsToRemove=[
+        "lasso2d", "select2d", "autoScale2d", "toggleSpikelines",
+        "hoverClosestCartesian", "hoverCompareCartesian", "zoom3d", "pan3d",
+        "orbitRotation", "tableRotation", "resetCameraDefault3d",
+        "resetCameraLastSave3d", "hoverClosest3d",
+    ],
+    toImageButtonOptions=dict(format="png", scale=2, filename="tattva-chart"),
+    scrollZoom=False,
+    doubleClick="reset",
+    responsive=True,
+)
+
+#: Back-compat alias. Anything still importing the old name gets the new
+#: config rather than a second, divergent one.
+PLOTLY_MODEBAR = PLOTLY_CONFIG
+
+
+def chart_layout(
+    height: int = 360,
+    show_legend: bool = True,
+    margin: dict | None = None,
+    responsive: bool = False,
+) -> dict:
+    """Return a base Plotly layout dict for the Obsidian Quant theme.
+
+    Args:
+        height: Fixed pixel height for the chart.
+        show_legend: Whether to show the legend.
+        margin: Custom margin dict.
+        responsive: If True, adds CSS-based responsive sizing via autosize.
+    """
+    ct = _chart_theme()
+    # Legended charts need headroom for the legend anchored above the plot
+    # area; unlegended ones should not pay for it.
+    _margin = dict(PLOTLY_MARGIN)
+    if show_legend:
+        _margin["b"] = 58        # the legend now sits under the x-axis
+    else:
+        _margin["t"] = 12
+    base = dict(
+        height=height,
+        showlegend=show_legend,
+        legend=({**PLOTLY_LEGEND,
+                 "font": {**PLOTLY_LEGEND["font"], "color": ct["font_color"]}}
+                if show_legend else None),
+        # PAINT THE CANVAS, never leave it transparent.
+        #
+        # These were rgba(0,0,0,0). A transparent Plotly canvas renders nothing
+        # of its own and shows whatever sits behind it, so the chart ground was
+        # never actually chosen by this app — it was inherited. On a device
+        # whose SYSTEM theme is light, any light bleed from the browser or from
+        # a Streamlit surface that has not been overridden lands inside the plot
+        # area, and Slate renders with pale patches behind dark-theme ink.
+        #
+        # Painting it with `panel_bg()` makes the ground explicit AND keeps it
+        # appearance-aware, which is the part a blanket "force dark" would get
+        # wrong: panel_bg() is #0F1217 under Slate and #FFFFFF under Paper, so
+        # Paper stays light on a dark-mode device by exactly the same mechanism
+        # that keeps Slate dark on a light-mode one. The device preference stops
+        # being consulted in either direction.
+        paper_bgcolor=panel_bg(),
+        plot_bgcolor=panel_bg(),
+        font=dict(family="JetBrains Mono, monospace", color=ct["font_color"], size=10),
+        hovermode="x unified",
+        hoverlabel=dict(
+            bgcolor=ct["hover_bg"],
+            font=dict(family="JetBrains Mono, monospace", size=11, color=ct["hover_text"]),
+            bordercolor=ct["hover_border"],
+            align="left",
+        ),
+        margin=margin or _margin,
+        spikedistance=-1,
+        # Colourway: any trace that does not name a colour draws from the app's
+        # own semantic ramp instead of Plotly's default D3 category-10 (the
+        # orange/purple/brown sequence that reads as a different product).
+        # Resolved per render, not from the import-time COLOR_* constants, so
+        # an unnamed trace follows the active theme like every named one.
+        colorway=[chart_color(n) for n in
+                  ("accent", "cyan", "emerald", "amber", "rose", "violet")],
+    )
+    if responsive:
+        base["autosize"] = True
+    return base
+
+
+#: Axis type. One family, one size, one colour across every plot — the same
+#: mono the tables and cards use, at the app's --fs-3xs (9px) tick / --fs-2xs
+#: (10px) title tiers, so a chart's axis labels are visibly the same kind of
+#: text as a table's column headers rather than Plotly's default 12px sans.
+_AXIS_TICK_FONT = dict(size=9, family="JetBrains Mono, monospace")
+_AXIS_TITLE_FONT = dict(size=10, family="JetBrains Mono, monospace")
+
+
+def style_axes(fig, y_title: str = "", x_title: str = "", y_range=None, row=None, col=None) -> None:
+    """Apply the app's one axis grammar to a Plotly figure.
+
+    Ticks and axis titles share the data face at the app's own micro sizes;
+    titles are a step dimmer than the ticks they label, because the number is
+    the reading and the unit is the caption. The crosshair is a hairline in
+    the theme's spike colour, and — critically — it now reads from the theme,
+    so on Paper it is a dark hairline rather than the white one that was
+    invisible against a white panel.
+    """
+    kw = {}
+    if row is not None:
+        kw["row"] = row
+    if col is not None:
+        kw["col"] = col
+
+    ct = _chart_theme()
+    fig.update_xaxes(
+        showgrid=True,
+        gridcolor=ct["grid"],
+        gridwidth=0.5,
+        zeroline=False,
+        linecolor=ct["axis_line"],
+        title_text=x_title,
+        title_font=dict(**_AXIS_TITLE_FONT, color=ct["tick"]),
+        tickfont=dict(**_AXIS_TICK_FONT, color=ct["tick"]),
+        # Crosshair. It was rendering as a hard white rule across the plot,
+        # which is the loudest mark on the panel and belongs to no part of the
+        # design system. A crosshair is a pointer, not a series: sub-pixel
+        # weight, dotted, and at the theme's own low-alpha spike colour.
+        showspikes=True,
+        spikemode="across",
+        spikesnap="cursor",
+        spikethickness=1,
+        spikedash="dash",
+        spikecolor=ct["spike"],
+        **kw,
+    )
+    fig.update_yaxes(
+        showgrid=True,
+        gridcolor=ct["grid"],
+        gridwidth=0.5,
+        zeroline=True,
+        zerolinecolor=ct["grid_zero"],
+        zerolinewidth=1,
+        linecolor=ct["axis_line"],
+        title_text=y_title,
+        title_font=dict(**_AXIS_TITLE_FONT, color=ct["tick"]),
+        range=y_range,
+        tickfont=dict(**_AXIS_TICK_FONT, color=ct["tick"]),
+        hoverformat=".2f",
+        # NO horizontal spike. A second crosshair arm doubles the ink for a
+        # reading the gridlines already give, and in `x unified` hover mode
+        # Plotly draws it as a hard opaque rule regardless of the alpha asked
+        # for — the solid white line across the plot. One dashed vertical
+        # crosshair is the whole crosshair now.
+        showspikes=False,
+        # (6) A FIXED standoff between the axis title and its tick labels.
+        # Plotly otherwise sets it from each subplot's widest tick label, so a
+        # stacked figure whose rows carry different magnitudes ("0.5" vs
+        # "-100") puts each row's y-title at a different x — the small
+        # misalignment down the left edge of the convergence chart.
+        title_standoff=14,
+        **kw,
+    )
+    # ── Crosshair, enforced on EVERY x-axis ──────────────────────────────
+    # This is why the white line survived three attempts to style it. The
+    # spike settings above are applied with `row=`/`col=`, which addresses one
+    # subplot's axis. On a stacked figure with `shared_xaxes=True` the visible
+    # spike is drawn from a DIFFERENT axis object than the ones being updated,
+    # so it kept Plotly's default — an opaque white rule — no matter what the
+    # per-row call said. A row-less update writes every x-axis in the figure.
+    fig.update_xaxes(
+        showspikes=True, spikemode="across", spikesnap="cursor",
+        spikethickness=1, spikedash="dot", spikecolor=ct["spike"],
+    )
+    fig.update_yaxes(showspikes=False)
+
+    # Backfill a 2-decimal hover on every visible trace. style_axes runs after
+    # all traces are added and right before st.plotly_chart on every chart, so
+    # this is the one place that fixes hover precision for ALL plots at once.
+    apply_default_hover(fig)
+
+
+def apply_default_hover(fig, precision: int = 2) -> None:
+    """Give every visible trace a 2-decimal hover, robustly.
+
+    We do NOT rely on a d3 number format inside the hovertemplate
+    (``%{y:.2f}``): under ``hovermode="x unified"`` Plotly leaves that format
+    UNAPPLIED and the hover leaks full float precision (e.g.
+    "Consensus (50/50): -0.3687992004699925"). Instead the values are
+    pre-formatted to strings in Python and stashed in ``customdata``, then the
+    template just inserts the finished string (``%{customdata[0]}``) — no
+    client-side number formatting involved, so it cannot be ignored.
+
+    Idempotent-ish: skips ``hoverinfo="skip"`` fills. Traces that already carry
+    a hover string via ``customdata`` (i.e. previously processed) are re-set
+    safely. Keeps the marker ``text`` label (e.g. the hero "S. Buy"/"Hold") and
+    the trace name when present.
+    """
+    for tr in fig.data:
+        if getattr(tr, "hoverinfo", None) == "skip":
+            continue
+        # Preserve two kinds of intentional templates:
+        #  • "%{x…}" — traces that show the X value on hover (e.g. the precedent
+        #    Z-vs-forward scatter, "Z: %{x:.2f}"); those run in closest mode where
+        #    d3 formats fine and the X is the point of the hover.
+        #  • "%{customdata…}" — already pre-formatted (by us on a prior pass, so
+        #    this stays idempotent across multi-row style_axes calls, or by a
+        #    caller that wants a custom label with a clipped value).
+        # Everything else (bare traces, and signal lines whose %{y:.2f} silently
+        # fails under x-unified) we (re)format via customdata below.
+        _ht = getattr(tr, "hovertemplate", None)
+        if _ht and ("%{x" in _ht or "%{customdata" in _ht):
+            continue
+        y = getattr(tr, "y", None)
+        if y is None:
+            continue
+        cd = []
+        for v in y:
+            try:
+                if v is None or (isinstance(v, float) and v != v):
+                    cd.append("—")
+                else:
+                    cd.append(f"{float(v):.{precision}f}".replace("-", "\u2212"))   # the typographic minus
+            except (TypeError, ValueError):
+                cd.append("—")           # non-numeric (category/text) → dash
+        try:
+            tr.customdata = [[s] for s in cd]
+        except (ValueError, TypeError):
+            continue
+        has_text = getattr(tr, "text", None) is not None
+        name = getattr(tr, "name", None)
+        if has_text:
+            tr.hovertemplate = "%{customdata[0]} · %{text}<extra></extra>"
+        elif name:
+            tr.hovertemplate = "%{fullData.name}: %{customdata[0]}<extra></extra>"
+        else:
+            tr.hovertemplate = "%{customdata[0]}<extra></extra>"
+
+
+# ── Sidebar pop-up guard ─────────────────────────────────────────────────────
+# On a screen narrower than 768px Streamlit collapses the sidebar on any press
+# outside it, so a tap dismisses the rail. A date picker's calendar is drawn in
+# a pop-up layer outside the sidebar's DOM, so the first tap on a day or a month
+# arrow counted as "outside" and the rail closed under the user's finger.
+# Dropdown menus never had the problem: they stop their own presses before
+# Streamlit's document-level listener sees them. This makes every pop-up do the
+# same, and only below 768px, where that listener acts. The iframe only hands
+# the listener to the page (so it outlives the iframe) and takes no space; the
+# CSS rule for `sidebar-popover-guard` lifts it out of the layout.
+_POPOVER_GUARD_JS = (  # no double quotes: it is embedded in one below
+    "(function(){if(window.__sidebarPopoverGuard)return;window.__sidebarPopoverGuard=true;"
+    "document.body.addEventListener('mousedown',function(e){var t=e.target;"
+    "if(window.innerWidth<768&&t&&t.closest&&t.closest('[data-baseweb=popover]'))"
+    "e.stopPropagation();});})();"
+)
+_POPOVER_GUARD_HTML = (
+    "<script>/* sidebar-popover-guard */(function(){try{var d=window.parent.document;"
+    "if(d.getElementById('sidebar-popover-guard'))return;"
+    "var s=d.createElement('script');s.id='sidebar-popover-guard';"
+    's.textContent="' + _POPOVER_GUARD_JS + '";'
+    "d.head.appendChild(s);}catch(e){}})();</script>"
+)
+
+
+def _guard_sidebar_popovers() -> None:
+    """Keep the sidebar open while a pop-up drawn from it (a calendar) is used."""
+    from streamlit.components.v1 import html as _html
+
+    _html(_POPOVER_GUARD_HTML, height=0)
+
+
+def inject_css(theme: str = "dark") -> None:
+    """Inject the Obsidian Quant Terminal CSS into the Streamlit app.
+
+    Loads from external theme.css file for maintainability. theme.css defines
+    the canonical DARK token block; when ``theme == "light"`` a second, small
+    ``:root { ... }`` override (``LIGHT_TOKENS``) is appended after it — later
+    source wins on identical specificity, so this repaints every component
+    without touching a single component rule or the DOM. No runtime
+    ``document.documentElement`` attribute toggling involved.
+
+    Injects on every render — Streamlit deduplicates identical <style> blocks.
+    """
+    if CSS_PATH.exists():
+        # Explicit UTF-8: theme.css embeds a Devanagari string (प्रज्ञम्) in a
+        # content: "..." rule. Path.read_text() with no encoding= falls back to
+        # the OS locale encoding, which on many Windows machines is cp1252 (not
+        # UTF-8) — that raises UnicodeDecodeError on the non-ASCII bytes and
+        # crashes the app on startup before anything else can render.
+        css = CSS_PATH.read_text(encoding="utf-8")
+    else:
+        css = "/* theme.css not found */"
+
+    if theme == "light":
+        css += LIGHT_TOKENS
+
+    st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
+    _guard_sidebar_popovers()
+
+
+# ── The run's two phases, and the percentage band each one owns ─────────────
+# One table, read by the progress bar and matching the phase headings the
+# console prints (`log.section(..., phase="PHASE 1")` in app.py). Without it
+# the bar showed a percentage and a free-text label with no way to tell which
+# phase of the run you were in, while the terminal beside it printed
+# "PHASE 2: Curation" — the same run described two different ways.
+#
+# The bands are closed intervals and must not overlap, because the phase is
+# DERIVED from the percentage: that keeps every call site free of a phase
+# argument it would have to keep in sync by hand, but it means a call site's
+# number decides which phase it is reported under. Phase 1 therefore ends at
+# 20 (its "Phase 1 Complete" milestone) and Phase 2 opens at 21.
+RUN_PHASES = (
+    (1, 0, 20, "Data & Regime"),
+    (2, 21, 100, "Curation"),
+)
+
+
+def _phase_of(pct: int) -> "tuple[int, int, str]":
+    """Which phase a percentage falls in, as ``(n, total, name)``."""
+    for n, lo, hi, name in RUN_PHASES:
+        if lo <= pct <= hi:
+            return n, len(RUN_PHASES), name
+    return len(RUN_PHASES), len(RUN_PHASES), RUN_PHASES[-1][3]
+
+
+def progress_bar(slot, pct: int, label: str, sub: str = "") -> None:
+    """Render the pipeline's progress card into an ``st.empty()`` slot.
+
+    The markup here and the rules in theme.css had drifted apart: the
+    stylesheet targeted ``.progress-track > i`` while this emitted a ``<div>``,
+    so the fill's width transition never applied and its colour had to be
+    inlined. The inline style also carried ``box-shadow: 0 0 10px <colour>`` —
+    a glow, on the one element every user watches for a minute on every run,
+    in a design system whose stated rule is that nothing glows.
+
+    Now: an ``<i>`` the stylesheet can actually reach, state carried by a
+    class rather than an inlined colour, and width the only inline value
+    (it is the datum).
+    """
+    is_complete = pct >= 100
+    state = " complete" if is_complete else ""
+    n, total, phase = _phase_of(pct)
+    slot.markdown(
+        f'<div class="progress-card{state}">'
+        f'<div class="progress-phase">Phase {n} of {total}'
+        f'<span class="pp-name">{html.escape(phase)}</span></div>'
+        f'<div class="progress-label">'
+        f'<span class="pulse-dot"></span>{html.escape(label)}'
+        f'<span class="progress-pct">{int(pct)}%</span>'
+        f'</div>'
+        + (f'<div class="progress-sub">{html.escape(sub)}</div>' if sub else "")
+        + f'<div class="progress-track"><i style="width:{int(pct)}%"></i></div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def apply_chart_theme(fig) -> None:
+    """Apply the Obsidian Quant Terminal theme to a Plotly figure (mutates in place)."""
+    fig.update_layout(**chart_layout())
+    style_axes(fig)
+
+
+# ── Hover numbers Plotly would print raw ─────────────────────────────────────
+# Plotly.js 3.1 (bundled by Streamlit 1.51 and 1.52) rejects a d3 number format
+# that pairs the sign flag with a fixed precision — `%{y:+.2f}`, `%{x:+,.2f}`,
+# `%{customdata:+.0f}` — and prints the raw float in its place, in every hover
+# mode: a tooltip read "Consensus : 0.2295574715461816 · NEUTRAL". Plain formats
+# (`.2f`, `,.2f`, `.1%`) are applied. So every signed field is formatted HERE, in
+# Python (which reads the same spec), and the template points at the finished
+# string in customdata. A numeric x axis with no hover format gets one, so the
+# header of a unified hover is "3.755", not "3.754925".
+# Called by render_chart_panel on every figure, after all traces are added.
+_TPL_FIELD = re.compile(r"%\{([A-Za-z_.]+(?:\[\d+\])?)(?::([^}]*))?\}")
+_D3_SPEC = re.compile(r"(?:(.)?([<>=^]))?([+\- ])?([$#])?(0)?(\d+)?(,)?(?:\.(\d+))?(~)?([efgd%])?")
+
+
+def _fmt_d3(v, spec: str):
+    """`v` formatted as d3-format `spec` would, or None when the spec has no Python twin."""
+    m = _D3_SPEC.fullmatch(spec)
+    if m is None:
+        return None
+    fill, align, sign, sym, zero, width, comma, prec, trim, typ = m.groups()
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "—" if v is None else str(v)
+    if f != f:
+        return "—"
+    if typ is None:                       # d3's default type: shortest, trailing zeros trimmed
+        typ, trim, prec = "g", "~", prec or "12"
+    if typ == "d":
+        typ, prec = "f", "0"
+    py = (f"{fill or '' if align else ''}{align or ''}{sign or ''}{'#' if sym == '#' else ''}"
+          f"{zero or ''}{width or ''}{comma or ''}{'.' + prec if prec else ''}{typ}")
+    try:
+        s = format(f, py)
+    except ValueError:
+        return None
+    if trim:
+        tail = ""
+        if s.endswith("%"):
+            s, tail = s[:-1], "%"
+        elif "e" in s:
+            s, e = s.split("e", 1)
+            tail = "e" + e
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
+        s += tail
+    if sym == "$":
+        s = s[0] + "$" + s[1:] if s[:1] in "+- " else "$" + s
+    return s.replace("-", "\u2212")       # the typographic minus, as every family number
+
+
+def _is_2d(vals) -> bool:
+    try:
+        first = vals[0]
+    except (TypeError, IndexError, KeyError):
+        return False
+    return hasattr(first, "__len__") and not isinstance(first, str)
+
+
+def _field_values(tr, name: str):
+    """The per-point values a template field reads, or None."""
+    if name.startswith("customdata"):
+        cd = getattr(tr, "customdata", None)
+        if cd is None:
+            return None
+        m = re.fullmatch(r"customdata\[(\d+)\]", name)
+        if m:
+            k = int(m.group(1))
+            return [row[k] if _is_2d([row]) and len(row) > k else None for row in cd]
+        return list(cd)
+    obj = tr
+    for part in name.split("."):
+        obj = getattr(obj, part, None) if obj is not None else None
+    if obj is None or isinstance(obj, (str, int, float)):
+        return None
+    return list(obj)
+
+
+def _numeric_floats(vals) -> bool:
+    """Do these axis values include a non-integer number (not a date, not a category)?"""
+    import numbers
+    seen = False
+    for v in vals[:500]:
+        if isinstance(v, bool) or not isinstance(v, numbers.Real):
+            return False
+        if float(v) != float(v):
+            continue
+        if float(v) != round(float(v)):
+            seen = True
+    return seen
+
+
+def _has_negative(vals) -> bool:
+    """Does a field's per-point data hold a negative number (flat or one level deep)?"""
+    import numbers
+    for v in (vals or [])[:5000]:
+        for x in (v if _is_2d([v]) else [v]):
+            if isinstance(x, numbers.Real) and not isinstance(x, bool) and x < 0:
+                return True
+    return False
+
+
+def fix_hover_formats(fig) -> None:
+    """Pre-format every number a hover or text template would print raw or with a hyphen.
+
+    A signed spec (``+.2f``) Plotly rejects outright. A plain one (``.1f``) it applies, but
+    with the ASCII hyphen-minus; where the field can be negative it is formatted here too,
+    so the hover carries the typographic minus every family number does."""
+    _minus_chart_text(fig)
+    for tr in fig.data:
+        tpls = {a: getattr(tr, a, None) for a in ("hovertemplate", "texttemplate")}
+        tpls = {a: t for a, t in tpls.items() if isinstance(t, str)}
+        fields = []
+        for a, t in tpls.items():
+            for m in _TPL_FIELD.finditer(t):
+                if (m.group(2) and m.group(0) not in [f[0] for f in fields]
+                        and ("+" in m.group(2) or _has_negative(_field_values(tr, m.group(1))))):
+                    fields.append((m.group(0), m.group(1), m.group(2)))
+        if not fields:
+            continue
+        values = {ph: _field_values(tr, name) for ph, name, _ in fields}
+        new = dict(tpls)
+        twod = [f for f in fields if values[f[0]] is not None and _is_2d(values[f[0]])
+                and not f[1].startswith("customdata")]
+        if twod:                                         # heatmap-like: z / text are grids
+            cd_free = getattr(tr, "customdata", None) is None
+            for ph, name, spec in twod:
+                grid = [[_fmt_d3(v, spec) for v in row] for row in values[ph]]
+                if any(s is None for row in grid for s in row):
+                    continue
+                if name == "text":
+                    tr.text = grid
+                    target = "%{text}"
+                elif cd_free:
+                    tr.customdata = grid
+                    cd_free = False
+                    target = "%{customdata}"
+                else:
+                    continue
+                new = {a: t.replace(ph, target) for a, t in new.items()}
+            for a, t in new.items():
+                setattr(tr, a, t)
+            continue
+        base = getattr(tr, "customdata", None)
+        one_d = False
+        if base is None:
+            n = next((len(v) for v in values.values() if v is not None), 0)
+            rows = [[] for _ in range(n)]
+        else:
+            lst = list(base)
+            if lst and _is_2d(lst):
+                rows = [list(r) for r in lst]
+            else:
+                rows, one_d = [[v] for v in lst], True
+        if not rows or len({len(r) for r in rows}) != 1:
+            continue
+        for ph, name, spec in fields:
+            vals = values[ph]
+            if vals is None or len(vals) != len(rows):
+                continue
+            strs = [_fmt_d3(v, spec) for v in vals]
+            if any(s is None for s in strs):
+                continue
+            k = len(rows[0])
+            for r, s in zip(rows, strs):
+                r.append(s)
+            new = {a: t.replace(ph, f"%{{customdata[{k}]}}") for a, t in new.items()}
+        if one_d:                                        # customdata became 2-D: column 0 is the old one
+            new = {a: re.sub(r"%\{customdata(?=[:}])", "%{customdata[0]", t) for a, t in new.items()}
+        tr.customdata = rows
+        for a, t in new.items():
+            setattr(tr, a, t)
+    # A unified hover's header is the axis value, formatted by the axis.
+    hm = getattr(fig.layout, "hovermode", None)
+    letter = "x" if hm in ("x", "x unified") else "y" if hm in ("y", "y unified") else None
+    if not letter:
+        return
+    refs = {getattr(tr, f"{letter}axis", None) or letter for tr in fig.data if hasattr(tr, f"{letter}axis")}
+    for ref in sorted(refs):
+        ax = fig.layout[f"{letter}axis{ref[1:]}"]
+        if ax.hoverformat or ax.tickformat or ax.type not in (None, "-", "linear"):
+            continue
+        vals = []
+        for tr in fig.data:
+            if hasattr(tr, f"{letter}axis") and (getattr(tr, f"{letter}axis", None) or letter) == ref:
+                v = getattr(tr, letter, None)
+                if v is not None and not isinstance(v, str):
+                    vals.extend(list(v)[:200])
+        if vals and _numeric_floats(vals):
+            ax.hoverformat = ",.3~f"
+
+
+# ── The typographic minus, at the render layer ───────────────────────────────
+# Every family number is signed with U+2212, never the hyphen-minus: −0.97, not
+# -0.97. Formatting at each source cannot hold that across hundreds of f-strings,
+# and a sentence whose number is only sometimes negative passes every test on the
+# day it is positive. So the two layers every number reaches the screen through
+# apply it: Streamlit's markdown (st.markdown, st.write, columns, the rail), and
+# the chart panel's text (fix_hover_formats, below render_chart_panel).
+# HTML-aware: only text and title="…" tooltips change; <style> and <script> are
+# left alone, and so is a hyphen after a word character or a dot (2026-12-04,
+# T-2, NIFTY-50, a-1). The family pins Streamlit exactly, which is what makes
+# wrapping DeltaGenerator.markdown safe; a Streamlit upgrade re-checks it.
+import re as _mre
+
+_SIGN_RX = _mre.compile(r"(?<![\w.\-])-(?=\d)")
+_TAG_RX = _mre.compile(r"(<[^<>]*>)")
+_TITLE_RX = _mre.compile(r'(\btitle=")([^"]*)(")')
+_RAW_RX = _mre.compile(r"<(style|script)\b", _mre.I)
+
+
+def typographic_minus(text: str) -> str:
+    """``text`` (markdown or HTML) with every hyphen-minus that signs a number made U+2212."""
+    if "-" not in text:
+        return text
+    out, raw = [], None
+    for part in _TAG_RX.split(text):
+        if part.startswith("<") and part.endswith(">"):
+            if raw is None:
+                m = _RAW_RX.match(part)
+                if m and not part.endswith("/>"):
+                    raw = m.group(1).lower()
+                elif 'title="' in part:
+                    part = _TITLE_RX.sub(lambda t: t.group(1) + _SIGN_RX.sub("−", t.group(2)) + t.group(3), part)
+            elif part.lower().startswith(f"</{raw}"):
+                raw = None
+            out.append(part)
+        else:
+            out.append(part if raw else _SIGN_RX.sub("−", part))
+    return "".join(out)
+
+
+def _install_typographic_minus() -> None:
+    """Route every markdown call through typographic_minus (once per process)."""
+    from streamlit.delta_generator import DeltaGenerator
+    md = DeltaGenerator.markdown
+    if getattr(md, "_typographic_minus", False):
+        return
+
+    def markdown(self, body, *args, **kwargs):
+        return md(self, typographic_minus(body) if isinstance(body, str) else body, *args, **kwargs)
+
+    markdown.__doc__, markdown.__name__ = md.__doc__, md.__name__
+    markdown._typographic_minus = True
+    DeltaGenerator.markdown = markdown
+    st.markdown = st._main.markdown          # the module-level alias is a bound method: rebind it
+
+
+def _minus_chart_text(fig) -> None:
+    """Trace text labels and annotations carry the typographic minus too."""
+    def conv(v):
+        if isinstance(v, str):
+            return typographic_minus(v)
+        if isinstance(v, (list, tuple)):                 # a heatmap's text is a grid
+            return [conv(x) for x in v]
+        return v
+
+    for tr in fig.data:
+        if isinstance(getattr(tr, "name", None), str) and "-" in tr.name:
+            tr.name = typographic_minus(tr.name)        # the legend reads the trace's name
+        txt = getattr(tr, "text", None)
+        if isinstance(txt, str):
+            tr.text = typographic_minus(txt)
+        elif txt is not None:
+            try:
+                vals = [list(v) if hasattr(v, "__len__") and not isinstance(v, str) else v for v in txt]
+            except TypeError:
+                continue
+            new = conv(vals)
+            if new != vals:
+                tr.text = new
+    for ann in (fig.layout.annotations or ()):
+        if isinstance(ann.text, str) and "-" in ann.text:
+            ann.text = typographic_minus(ann.text)
+
+
+_install_typographic_minus()
