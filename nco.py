@@ -572,10 +572,46 @@ def trend_breadth(prices: pd.DataFrame, members: Sequence[str],
     return (hits / total) if total else 0.0
 
 
+def _inner_weights(cov: np.ndarray, ii: np.ndarray, inner: str) -> np.ndarray:
+    """Weights WITHIN one block, summing to 1.
+
+    "inverse_vol" sizes each name inverse to its own volatility and ignores how
+    a block's members move together. "hrp" hands the block's own sub-covariance
+    to the same solver the HRP style uses, so a block holding four near-identical
+    bank funds and one unrelated one splits by correlation structure rather than
+    by volatility alone.
+
+    MEASURED (research/block_evolve.py, 176 months on the index panel): "hrp"
+    beat "inverse_vol" in 24 of 24 block structures tried — every blockset, every
+    outer layer, both covariance windows — median +0.48 %/yr, worst +0.22. That
+    consistency is the case for it. The margin itself is NOT significant against
+    ERC once the 1,767 configurations the search scored are corrected for.
+    """
+    if len(ii) == 0:
+        return np.zeros(0)
+    if len(ii) == 1:
+        return np.ones(1)
+    if inner == "inverse_vol":
+        iv = 1.0 / np.sqrt(np.maximum(np.diag(cov)[ii], 1e-12))
+        return iv / iv.sum()
+    if inner != "hrp":
+        raise ValueError(f"unknown inner layer {inner!r}")
+    sub = cov[np.ix_(ii, ii)]
+    sd = np.sqrt(np.maximum(np.diag(sub), 1e-12))
+    corr = sub / np.outer(sd, sd)
+    np.fill_diagonal(corr, 1.0)
+    w = np.asarray(hrp_weights(sub, np.clip(corr, -1.0, 1.0)), dtype=float).ravel()
+    t = float(w.sum())
+    # A block of two or three names is where recursive bisection has least to say;
+    # if it returns nothing usable, hold the block equally rather than hold nothing.
+    return w / t if t > 1e-12 and np.all(np.isfinite(w)) else np.full(len(ii), 1.0 / len(ii))
+
+
 def block_weights(cov: np.ndarray, names: Sequence[str],
                   blocks: Optional[Dict[str, Tuple[str, ...]]] = None,
                   max_block: float = BLOCK_MAX_WEIGHT,
-                  gate: Optional[Dict[str, float]] = None) -> np.ndarray:
+                  gate: Optional[Dict[str, float]] = None,
+                  inner: str = "inverse_vol") -> np.ndarray:
     """Risk parity ACROSS blocks, inverse-volatility WITHIN them.
 
     Two layers, and neither forecasts anything. A block's weight is inverse to the
@@ -629,8 +665,7 @@ def block_weights(cov: np.ndarray, names: Sequence[str],
             continue
         live = members_by_block[b]
         ii = np.array([idx[s] for s in live])
-        iv = 1.0 / np.sqrt(var[ii])
-        w[ii] += wb * (iv / iv.sum())
+        w[ii] += wb * _inner_weights(cov, ii, inner)
     return w
 
 
@@ -755,13 +790,41 @@ METHOD_SPECS = {
         "needs_covariance": True,
         "needs_blocks": True,
         "holds_cash": False,
-        "evidence": ("19.8%/yr at Sharpe 0.97 and max drawdown -11.6% against equal "
-                     "weight's 9.2% / 0.25 / -16.8%, at 13.5% turnover a rebalance. "
-                     "The gain is entirely cross-asset: restricted to the two India "
-                     "blocks the same allocator returns 3.8% with a NEGATIVE Sharpe, "
-                     "so none of it is sector selection. Against 500 random groupings "
-                     "of identical shape it sits at the 99.6th percentile."),
-        "long_run": "+10.6%/yr against Equal Weight on the ETF book, but over 2.4 years (Sharpe SE 0.65)",
+        "evidence": ("14.70%/yr at Sharpe 0.65 and max drawdown -23.0% over 176 months "
+                     "on the index panel, against ERC's 14.24 / 0.62 / -23.5 — the best "
+                     "book of the three incumbents and the cheapest to run at 1.8% "
+                     "turnover a rebalance, but only +0.46%/yr over ERC at t 1.03, "
+                     "which is NOT significant. The margin is entirely cross-asset: "
+                     "over the 17 Indian sleeves alone it is -0.28%/yr at t -0.22. "
+                     "Against 500 random groupings of identical shape the map sits at "
+                     "the 98.6th percentile, at lower volatility than the median."),
+        "long_run": "+0.46%/yr against ERC over 176 months, t 1.03 — indistinguishable",
+        "sip_default": False,
+    },
+    "BLOCK_RP_HRP": {
+        "label": "Block Risk Parity (HRP inner)",
+        "short": "BLKHRP",
+        "family": "preservation",
+        "formula": "block weight ~ 1 / vol(block equal-weighted), then HRP within",
+        "tagline": "Equal risk across blocks, recursive bisection inside each",
+        "uses_clusters": True,
+        "uses_momentum": False,
+        "rc_target": "block",
+        "needs_covariance": True,
+        "needs_blocks": True,
+        "holds_cash": False,
+        "block_inner": "hrp",
+        "evidence": ("14.92%/yr at Sharpe 0.67 and max drawdown -22.5% over 176 "
+                     "months on the index panel — the best of every style measured, "
+                     "on return, volatility, drawdown and Sharpe at once — and ahead "
+                     "of the best incumbent in ALL THREE eras (+0.41 / +0.50 / +0.65), "
+                     "the only configuration of 1,767 searched to manage that. Against "
+                     "ERC: +0.68%/yr at t 1.93, +0.81 at t 2.51 matched for volatility. "
+                     "Clears the uncorrected bar, NOT the correction for 1,767 "
+                     "configurations (4.03). Its case is consistency, not significance: "
+                     "the HRP inner layer beat inverse-vol in 24 of 24 structures, "
+                     "median +0.48%/yr. Costs 2.7% turnover a rebalance against 1.8%."),
+        "long_run": "+0.68%/yr against ERC over 176 months, t 1.93 — not established",
         "sip_default": False,
     },
     "BLOCK_RP_VT": {
@@ -837,7 +900,8 @@ METHOD_SPECS = {
 # only styles that cannot run on every universe (`needs_blocks`), and they rest on
 # 2.4 years rather than the 2007-26 panel the others were measured over. Equal
 # Weight stays the default and the bar.
-METHOD_ORDER = ("EQUAL", "ERC", "HRP", "BLOCK_RP", "BLOCK_RP_VT", "BLOCK_TWO_LAYER")
+METHOD_ORDER = ("EQUAL", "ERC", "HRP", "BLOCK_RP", "BLOCK_RP_HRP", "BLOCK_RP_VT",
+                "BLOCK_TWO_LAYER")
 METHODS = METHOD_ORDER
 
 # Momentum tilt strength. 0.5 is the measured setting; the parameter surface is
@@ -1213,7 +1277,7 @@ def compute_nco_portfolio(history: Sequence[Tuple[object, pd.DataFrame]],
         return empty
     elif _m == "HRP":
         w, _hrp_windows = hrp_staggered(history, est_names, cov, corr, lookback)
-    elif _m in ("BLOCK_RP", "BLOCK_RP_VT", "BLOCK_TWO_LAYER"):
+    elif _m in ("BLOCK_RP", "BLOCK_RP_HRP", "BLOCK_RP_VT", "BLOCK_TWO_LAYER"):
         # The breadth gate is the only part that reads prices rather than the
         # covariance. What it gates away is carried out of the book as cash, so
         # its effect on gross exposure is captured here and reapplied after
@@ -1235,7 +1299,8 @@ def compute_nco_portfolio(history: Sequence[Tuple[object, pd.DataFrame]],
                     _members[_b].append(str(_s))
             _gate = {b: trend_breadth(_px_panel, ms)
                      for b, ms in _members.items()}
-        w = block_weights(cov, alloc_names, gate=_gate, max_block=BLOCK_MAX_WEIGHT)
+        w = block_weights(cov, alloc_names, gate=_gate, max_block=BLOCK_MAX_WEIGHT,
+                          inner=str(_spec.get("block_inner", "inverse_vol")))
         _block_gate_gross = float(np.clip(w.sum(), 0.0, 1.0))
         _tot = float(w.sum())
         w = w / _tot if _tot > 1e-12 else np.full(len(alloc_names),
@@ -1606,6 +1671,7 @@ __all__ = [
     "block_of",
     "block_coverage",
     "block_weights",
+    "_inner_weights",
     "portfolio_vol_ann",
     "trend_breadth",
     "vol_target_scale",

@@ -8,6 +8,43 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ---
 
 ## [Unreleased]
+### ✨ Added — Block Risk Parity (HRP inner), the one survivor of 1,767 configurations
+`research/block_evolve.py` searched for a block style that beats Equal Weight, ERC
+and HRP, on the repo's own discovery/holdout split: discovery 2012-19, holdout
+2020-26 run once, candidate and ship rules fixed in writing beforehand. Four
+iterations, 1,767 configurations — block structures, outer layers, caps, floors,
+nine volatility rules, seven trend gates, four inner solvers, two covariance
+windows, two rebalance frequencies.
+
+**One configuration survived**, and it is the plainest: risk parity across the
+same four blocks, but **HRP inside each block** instead of inverse volatility.
+Fully invested, no gate, no overlay, no new parameter.
+
+| | CAGR | vol | maxDD | Sharpe | turn/mo |
+|---|---|---|---|---|---|
+| **Block Risk Parity (HRP inner)** | **14.92** | 12.57 | −22.57 | **0.67** | 2.63 |
+| Block Risk Parity | 14.70 | 12.65 | −22.99 | 0.65 | 1.82 |
+| Equal Risk Contribution | 14.24 | 12.78 | −23.53 | 0.62 | 2.18 |
+| Risk Parity (HRP) | 13.83 | 12.48 | −22.52 | 0.60 | 4.42 |
+| Equal Weight | 13.37 | 14.91 | −28.21 | 0.50 | 1.70 |
+
+The best book of every style measured, and ahead of the best incumbent in all
+three eras (+0.34 / +0.68 / +0.50) — the only one of the 1,767 to do that.
+Against ERC +0.68 %/yr at t 1.86: clears the uncorrected bar, **fails** the
+repo's 2.576 and the Bonferroni correction for 1,767 configurations, and is
+**not distinguishable from plain Block Risk Parity** (t 0.67). Shipped on
+consistency rather than significance: the inner-layer swap won in 24 of 24
+block structures tried, and nothing was fitted to make it work — the block cap
+and the non-India floor are both inert.
+
+The search also rules things out. **The trend gate is dead**: of 999
+configurations carrying one, not one reaches the leaders at any stage, so Block
+Two-Layer cannot be repaired by retuning. **Volatility overlays do not survive a
+holdout**: both overlay finalists lost it. Quarterly rebalancing costs 4.1 %/yr.
+And the selection itself failed informatively — discovery ranked a near-tied
+sibling first, which then lost the holdout by 1.67 %/yr, which is the clearest
+evidence that margins this size are inside the noise.
+
 ### 🔍 Measured — the three Block styles over 15 years, not 2.4
 `research/block_edge.py` runs all six styles over the 21-sleeve index panel
 `research/sip_test.py` built for the 66-idea series — the ETF book through the
