@@ -1,7 +1,7 @@
 import os, sys, logging, importlib.util, harness, numpy as np, pandas as pd
 harness.build(n_days=14, n_sym=12); os.chdir(harness.WORK)
 # the tools load "app.py" from the cwd
-for f in ("app.py","backtest.py","lookback.py","backdata.py"):
+for f in ("app.py","backtest.py","lookback.py","market_data.py"):
     tgt = os.path.join(harness.WORK, f)
     if os.path.islink(tgt) or os.path.exists(tgt): os.remove(tgt)
     os.symlink(os.path.join(harness.REPO, f), tgt)
@@ -12,7 +12,7 @@ def load(name):
     return m
 
 P = load("app"); logging.disable(logging.CRITICAL)
-data = P.load_historical_data()
+data = P.load_historical_data(history_days=34)
 hmap = {d.strftime('%Y-%m-%d'): df for d, df in data}
 dates = sorted(hmap)
 fails = []
@@ -23,7 +23,6 @@ def check(c, m):
 print("=== imports ===")
 LB = load("lookback"); check(True, "lookback.py imports")
 BT = load("backtest"); check(True, "backtest.py imports")
-BD_spec = importlib.util.spec_from_file_location("backdata", os.path.join(harness.WORK,"backdata.py"))
 
 print("\n=== shared config identity ===")
 # lookback.py binds its handle inside main(); check its loader instead.

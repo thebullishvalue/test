@@ -4,7 +4,7 @@ __pycache__/
 venv/
 .env
 
-# Generated data & artifacts
+# Runtime artifacts
 data/
 system.log
 *.log

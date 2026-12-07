@@ -247,9 +247,21 @@ def main():
     # different members, so it was never analysing the mixes the system actually runs.
     PORTFOLIO_STYLES = core.PORTFOLIO_STYLES
 
-    all_historical_data = core.load_historical_data()
+    st.sidebar.header("\U0001F4E1 Live Market Data")
+    history_days = st.sidebar.number_input(
+        "Snapshot dates to build", min_value=15, max_value=400,
+        value=core.DEFAULT_HISTORY_DAYS, step=5,
+        help="Fetched live from Yahoo Finance and recomputed as of each date, so this "
+             "drives load time (roughly 0.4s per date for 30 symbols). It caps the "
+             "lookback range below.")
+    if st.sidebar.button("\U0001F504 Refresh market data", use_container_width=True):
+        core.load_market_snapshots.clear()
+        st.rerun()
+
+    all_historical_data = core.load_historical_data(history_days=int(history_days))
     if not all_historical_data:
-        st.error("No historical data found. Please ensure data exists in the `data/historical` directory.")
+        st.error("Could not build any snapshots from live data. Check symbols.txt "
+                 "(Indian listings need the '.NS' suffix) and that Yahoo Finance is reachable.")
         st.stop()
         
     historical_data_map = {date.strftime('%Y-%m-%d'): df for date, df in all_historical_data}

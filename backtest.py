@@ -212,7 +212,8 @@ def run_pragati_system_backtest(start_date, end_date, buy_trigger_col, buy_trigg
                                 capital_amount, deployment_style, lookback_period, selected_style, 
                                 _status_placeholder, _external_trigger_df):
     logger.info(f"STARTING: Pragati System Backtest | Mode: {deployment_style}")
-    all_historical_data = core.load_historical_data()
+    all_historical_data = core.load_historical_data(
+        history_days=st.session_state.get('history_days', core.DEFAULT_HISTORY_DAYS))
     simulation_data = [(d, df) for d, df in all_historical_data if start_date <= d.date() <= end_date]
     daily_values, portfolio_units, total_investment, current_capital, buy_signal_active = [], {}, 0, capital_amount, False
     trade_log = []
@@ -291,7 +292,8 @@ def run_individual_strategies_backtest(start_date, end_date, buy_trigger_col, bu
                                        capital_amount, deployment_style,
                                        _status_placeholder, _external_trigger_df):
     logger.info(f"STARTING: Individual Strategy Analysis | Mode: {deployment_style}")
-    all_historical_data = core.load_historical_data()
+    all_historical_data = core.load_historical_data(
+        history_days=st.session_state.get('history_days', core.DEFAULT_HISTORY_DAYS))
     strategies = core.build_strategies()
     simulation_data = [(d, df) for d, df in all_historical_data if start_date <= d.date() <= end_date]
     all_results = {}
@@ -450,8 +452,26 @@ def main():
     st.title("Backtest Engine - Analytics & Optimization")
     st.sidebar.title("⚙️ Controls")
     analysis_mode = st.sidebar.radio("Select Analysis Mode", ["Backtest Simulation", "Lookback Sensitivity Analysis"])
-    all_historical_data = core.load_historical_data()
-    if not all_historical_data: st.error("No historical data found."); return
+
+    st.sidebar.header("\U0001F4E1 Live Market Data")
+    history_days = st.sidebar.number_input(
+        "Snapshot dates to build", min_value=15, max_value=400,
+        value=core.DEFAULT_HISTORY_DAYS, step=5,
+        help="Fetched live from Yahoo Finance and recomputed as of each date, so this "
+             "drives load time (roughly 0.4s per date for 30 symbols). It bounds the "
+             "backtest window and the maximum lookback.")
+    if st.sidebar.button("\U0001F504 Refresh market data", use_container_width=True):
+        core.load_market_snapshots.clear()
+        st.rerun()
+    st.session_state.history_days = int(history_days)
+
+    all_historical_data = core.load_historical_data(history_days=int(history_days))
+    if not all_historical_data:
+        st.error("Could not build any snapshots from live data. Check symbols.txt "
+                 "(Indian listings need the '.NS' suffix) and that Yahoo Finance is reachable.")
+        return
+    st.sidebar.caption(f"{len(all_historical_data)} snapshots \u00b7 "
+                       f"{all_historical_data[0][0]:%Y-%m-%d} to {all_historical_data[-1][0]:%Y-%m-%d}")
     historical_data_map = {d.strftime('%Y-%m-%d'): df for d, df in all_historical_data}
     available_dates_str = sorted(historical_data_map.keys(), reverse=True)
 

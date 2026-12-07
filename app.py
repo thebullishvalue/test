@@ -19,10 +19,12 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import logging
 from abc import ABC, abstractmethod
-from typing import List, Dict, Tuple
+from typing import List, Dict, Optional, Sequence, Tuple
 import io
 import re
 from scipy import stats
+import market_data
+from market_data import DEFAULT_FETCH_PERIOD, DEFAULT_HISTORY_DAYS
 from sklearn.preprocessing import StandardScaler
 
 # --- System Configuration ---
@@ -2058,19 +2060,39 @@ class VolatilitySurfer(BaseStrategy):
         return self._allocate_portfolio(eligible_stocks, sip_amount)
 
 # --- Core Backtesting & Curation Engine (Optimized) ---
-@st.cache_data
-def load_historical_data() -> List[Tuple[datetime, pd.DataFrame]]:
-    historical_dir = 'data/historical'
-    if not os.path.exists(historical_dir): return []
-    files = [f for f in os.listdir(historical_dir) if f.endswith('.csv')]
-    data = []
-    for f in files:
-        try:
-            date = datetime.strptime(f.split('.')[0], '%Y-%m-%d')
-            df = pd.read_csv(os.path.join(historical_dir, f))
-            if not df.empty: data.append((date, df))
-        except Exception as e: logging.warning(f"Skipping invalid file {f}: {e}")
-    return sorted(data, key=lambda x: x[0])
+@st.cache_data(ttl=900, show_spinner=False)
+def load_market_snapshots(symbols: Tuple[str, ...], history_days: int, period: str):
+    """
+    Fetch live OHLCV and build indicator snapshots. Cached for 15 minutes, keyed on the
+    arguments, so the strategies, backtests and sensitivity sweeps all reuse one fetch.
+    """
+    frames = market_data.fetch_ohlcv(symbols, period)
+    if not frames:
+        return [], pd.DataFrame()
+    bar = st.progress(0.0, text="Building indicator snapshots...")
+    try:
+        snapshots = market_data.build_snapshots(
+            frames=frames, history_days=history_days,
+            progress=lambda frac, text: bar.progress(frac, text=text))
+    finally:
+        bar.empty()
+    return snapshots, market_data.coverage_report(frames)
+
+
+def load_historical_data(symbols: Optional[Sequence[str]] = None,
+                         history_days: int = DEFAULT_HISTORY_DAYS,
+                         period: str = DEFAULT_FETCH_PERIOD) -> List[Tuple[datetime, pd.DataFrame]]:
+    """
+    Indicator snapshots, newest last, fetched live from Yahoo Finance.
+
+    Keeps the name and return shape of the old CSV reader so every caller - the
+    strategies, backtest.py and lookback.py - is unaffected by the change of source.
+    """
+    resolved = tuple(symbols) if symbols else tuple(market_data.load_symbols())
+    if not resolved:
+        return []
+    snapshots, _ = load_market_snapshots(resolved, int(history_days), period)
+    return snapshots
 
 TIER_SIZE = 10
 
@@ -2129,10 +2151,40 @@ def calculate_advanced_metrics(returns_with_dates: List[Dict]) -> Tuple[Dict, fl
     metrics = {'total_return': total_return, 'annual_return': annual_return, 'volatility': volatility, 'sharpe': sharpe, 'sortino': sortino, 'max_drawdown': max_drawdown, 'calmar': calmar, 'win_rate': win_rate, 'kelly_criterion': kelly}
     return metrics, periods_per_year
 
-# Softmax over raw annualised Sharpe collapses onto a single strategy once the spread
-# exceeds roughly 6, which short training windows produce easily. Bound the inputs so
-# the blend stays a blend. Raise this to allow more concentration.
-SHARPE_SOFTMAX_CLIP = 3.0
+# Temperature for the Sharpe softmax. Scores are standardised first (see
+# _softmax_weights), so this is in units of cross-sectional standard deviations:
+# higher concentrates the blend on the leaders, lower flattens it toward equal weight.
+SHARPE_SOFTMAX_BETA = 1.0
+
+
+def _softmax_weights(values, beta: float = SHARPE_SOFTMAX_BETA) -> np.ndarray:
+    """
+    Softmax over scores, standardised first so the result does not depend on their scale.
+
+    A plain softmax over raw annualised Sharpe is scale-sensitive in both directions.
+    Where the spread is wide it collapses onto one strategy; and clipping the inputs to a
+    fixed band - the previous guard here - destroys all differentiation whenever the whole
+    cohort sits outside that band, which short training windows do routinely (annualising
+    ~30 daily periods lifts every Sharpe into the high single digits). Standardising
+    keeps the ordering and the relative gaps while bounding concentration, because z
+    itself is bounded by the cohort's own shape.
+    """
+    v = np.asarray(values, dtype=float)
+    v = np.where(np.isfinite(v), v, 0.0)
+    n = v.size
+    if n == 0:
+        return v
+    if n == 1:
+        return np.ones(1)
+    sd = float(v.std())
+    if sd <= 1e-12:
+        return np.full(n, 1.0 / n)
+    z = (v - v.mean()) / sd
+    exp_z = np.exp(beta * (z - z.max()))
+    total = exp_z.sum()
+    if total <= 0 or not np.isfinite(total):
+        return np.full(n, 1.0 / n)
+    return exp_z / total
 
 
 def _strategy_sharpe(entry: Dict) -> float:
@@ -2161,16 +2213,9 @@ def calculate_strategy_weights(performance: Dict) -> Dict[str, float]:
     if not strat_names:
         return {}
 
-    sharpe_values = np.clip(
-        np.array([_strategy_sharpe(strat_perf[name]) for name in strat_names], dtype=float),
-        -SHARPE_SOFTMAX_CLIP, SHARPE_SOFTMAX_CLIP)
-
-    exp_sharpes = np.exp(sharpe_values - np.max(sharpe_values))
-    total_score = np.sum(exp_sharpes)
-    if total_score <= 0 or not np.isfinite(total_score):
-        return {name: 1.0 / len(strat_names) for name in strat_names}
-
-    weights = exp_sharpes / total_score
+    sharpe_values = np.array([_strategy_sharpe(strat_perf[name]) for name in strat_names],
+                             dtype=float)
+    weights = _softmax_weights(sharpe_values)
     return {name: float(weights[i]) for i, name in enumerate(strat_names)}
 
 def _calculate_performance_on_window(window_data: List[Tuple[datetime, pd.DataFrame]], strategies: Dict[str, BaseStrategy], training_capital: float) -> Dict:
@@ -2283,26 +2328,11 @@ def curate_final_portfolio(strategies: Dict[str, BaseStrategy], performance: Dic
             subset_weights[name] = {}
             continue
 
-        tier_sharpes = np.clip(
-            np.array([sub_perfs.get(tier, 1.0 - (int(tier.split('_')[1]) * 0.05)) for tier in tier_names],
-                     dtype=float),
-            -SHARPE_SOFTMAX_CLIP, SHARPE_SOFTMAX_CLIP)
-        tier_sharpes = np.where(np.isfinite(tier_sharpes), tier_sharpes, 0.0)
-
-        if tier_sharpes.size == 0:
-            subset_weights[name] = {}
-            continue
-
-        # Stabilize the exp calculation to prevent overflow
-        stable_sharpes = tier_sharpes - np.max(tier_sharpes)
-        exp_sharpes = np.exp(stable_sharpes)
-        total_exp = np.sum(exp_sharpes)
-
-        if total_exp > 0 and np.isfinite(total_exp):
-            subset_weights[name] = {tier: exp_sharpes[i] / total_exp for i, tier in enumerate(tier_names)}
-        else: # Fallback to equal weighting
-            equal_weight = 1.0 / len(tier_names) if tier_names else 0
-            subset_weights[name] = {tier: equal_weight for tier in tier_names}
+        tier_sharpes = np.array(
+            [sub_perfs.get(tier, 1.0 - (int(tier.split('_')[1]) * 0.05)) for tier in tier_names],
+            dtype=float)
+        tier_w = _softmax_weights(tier_sharpes)
+        subset_weights[name] = {tier: float(tier_w[i]) for i, tier in enumerate(tier_names)}
 
     aggregated_holdings = {}
     for name, strategy in strategies.items():
@@ -2924,18 +2954,56 @@ def resolve_mix(style: str, mix_name: str) -> Dict[str, BaseStrategy]:
 def main():
     strategies = build_strategies()
 
+    # Data controls come first: the universe and history depth decide what gets fetched.
+    with st.sidebar:
+        st.markdown("# \u2699\ufe0f Configuration")
+        st.markdown("### Live Market Data")
+        symbols_text = st.text_area(
+            "Universe (one symbol per line)",
+            value="\n".join(market_data.load_symbols()),
+            height=150,
+            help="Yahoo Finance tickers. Indian listings need the '.NS' suffix.")
+        symbols = tuple(dict.fromkeys(
+            s.strip().upper() for s in symbols_text.splitlines() if s.strip()))
+        history_days = st.number_input(
+            "Snapshot dates to build", min_value=15, max_value=400,
+            value=DEFAULT_HISTORY_DAYS, step=5,
+            help="Indicators are recomputed as of each date, so this drives load time "
+                 "(roughly 0.4s per date for 30 symbols). It also caps the training lookback.")
+        if st.button("\U0001F504 Refresh market data", use_container_width=True,
+                     help="Live data is cached for 15 minutes; this forces a refetch."):
+            load_market_snapshots.clear()
+            st.rerun()
 
-    all_historical_data = load_historical_data()
+    if not symbols:
+        st.error("No symbols given. Add at least one Yahoo Finance ticker in the sidebar.")
+        return
+
+    all_historical_data = load_historical_data(symbols, history_days)
 
     if not all_historical_data:
-        st.error("No historical data found in 'data/historical'. Please add historical CSV files (e.g., '2023-10-17.csv').")
+        st.error("Could not build any snapshots from live data. Check the tickers in the "
+                 "sidebar (Indian listings need the '.NS' suffix) and that Yahoo Finance "
+                 "is reachable.")
         return
+
+    with st.sidebar:
+        coverage = load_market_snapshots(symbols, int(history_days), DEFAULT_FETCH_PERIOD)[1]
+        if not coverage.empty:
+            short = coverage[coverage['ma200 weekly'] == 'no']
+            st.caption(f"{len(coverage)} symbols live \u00b7 snapshots "
+                       f"{all_historical_data[0][0]:%Y-%m-%d} to {all_historical_data[-1][0]:%Y-%m-%d}")
+            if not short.empty:
+                st.warning(f"{len(short)} of {len(coverage)} symbols lack the ~4 years of "
+                           f"history a 200-period weekly MA needs; those readings fall back "
+                           f"to a median proxy.", icon="\u26a0\ufe0f")
+            with st.expander("Data coverage by symbol"):
+                st.dataframe(coverage, use_container_width=True, hide_index=True)
 
     historical_data_map = {date.strftime('%Y-%m-%d'): df for date, df in all_historical_data}
     available_dates = sorted(historical_data_map.keys(), reverse=True)
 
     with st.sidebar:
-        st.markdown("# ⚙️ Configuration")
         st.markdown("### Analysis Configuration")
         selected_date_str = st.selectbox(
             "Select Analysis Date",

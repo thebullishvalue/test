@@ -1,7 +1,7 @@
 import os, logging, harness, numpy as np, pandas as pd
 harness.build(); os.chdir(harness.WORK)
 P = harness.load_app(); logging.disable(logging.CRITICAL)
-data = P.load_historical_data()
+data = P.load_historical_data(history_days=34)
 df = data[-1][1]
 fails = []
 def check(cond, msg):
@@ -34,6 +34,28 @@ print("  weights:", {k: round(v,4) for k,v in sw.items()})
 print("  sharpes:", {k: round(v['metrics']['sharpe'],3) for k,v in perf['strategy'].items() if k!='System_Curated'})
 check(len({round(v,9) for v in sw.values()}) > 1, "weights differentiate between strategies")
 check('System_Curated' not in sw, "System_Curated excluded from the strategy blend")
+
+print("\n=== 3b) blend weighting is scale-invariant ===")
+# An absolute clip on Sharpe flattened the blend whenever the whole cohort sat outside
+# the band, which short training windows produce routinely. Weights must depend on the
+# shape of the cohort, not its absolute level.
+base = [0.8, 1.2, 0.5, 1.5, 1.0]
+ref = [round(float(v), 6) for v in
+       P.calculate_strategy_weights({'strategy': {f's{i}': {'sharpe': v} for i, v in enumerate(base)}}).values()]
+ok = True
+for shift in (0.0, 5.0, 10.0, 40.0):
+    got = [round(float(v), 6) for v in P.calculate_strategy_weights(
+        {'strategy': {f's{i}': {'sharpe': v + shift} for i, v in enumerate(base)}}).values()]
+    same = all(abs(a - b) < 1e-9 for a, b in zip(ref, got))
+    ok &= same
+    print(f"  sharpes +{shift:>4.0f} -> {got}  {'same' if same else 'DIFFERS'}")
+check(ok, "a constant shift in Sharpe leaves the blend unchanged")
+spread = P.calculate_strategy_weights({'strategy': {f's{i}': {'sharpe': v}
+         for i, v in enumerate([5, 8, 3, 12, 6])}})
+mx = max(float(v) for v in spread.values())
+effn = 1 / sum(float(v) ** 2 for v in spread.values())
+print(f"  wide spread [5,8,3,12,6] -> max={mx:.3f} effN={effn:.2f}")
+check(mx < 0.80 and effn > 2.0, "a wide Sharpe spread does not collapse onto one strategy")
 
 print("\n=== 4) curated portfolio honours min/max at every size ===")
 ok = True
